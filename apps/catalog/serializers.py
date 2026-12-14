@@ -4,6 +4,7 @@ from django.db.models import Count, Q
 from django.utils import timezone
 from rest_framework import serializers
 
+from . import bunny
 from .models import Banner, Category, Episode, Series
 
 
@@ -29,13 +30,27 @@ class SeriesListSerializer(serializers.ModelSerializer):
         return series.created_at >= timezone.now() - timedelta(days=NEW_SERIES_DAYS)
 
 
+def episode_thumbnail(episode, request=None):
+    """Miniature de l'épisode : image envoyée à la main en priorité, sinon celle générée par Bunny."""
+    if episode.thumbnail:
+        url = episode.thumbnail.url
+        return request.build_absolute_uri(url) if request else url
+    if episode.bunny_video_id and bunny.cdn_hostname():
+        return bunny.thumbnail_url(episode.bunny_video_id, episode.bunny_thumbnail)
+    return None
+
+
 class EpisodeSerializer(serializers.ModelSerializer):
     is_free = serializers.SerializerMethodField()
     is_locked = serializers.SerializerMethodField()
+    thumbnail = serializers.SerializerMethodField()
 
     class Meta:
         model = Episode
         fields = ["id", "number", "title", "duration_seconds", "thumbnail", "is_free", "is_locked", "view_count"]
+
+    def get_thumbnail(self, episode):
+        return episode_thumbnail(episode, self.context.get("request"))
 
     def get_is_free(self, episode):
         return self.context["access"].is_free(episode)

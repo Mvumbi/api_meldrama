@@ -9,7 +9,7 @@ PERMISSIONS = [
     ("dashboard.view", "Voir le tableau de bord (chiffres clés)", "Tableau de bord"),
     ("analytics.view", "Voir l'audience : visiteurs, pays, villes, appareils", "Audience"),
     ("series.view", "Voir les séries et leurs statistiques", "Séries"),
-    ("series.manage", "Publier ou dépublier les séries", "Séries"),
+    ("series.manage", "Créer et modifier les séries et épisodes, envoyer les vidéos, publier", "Séries"),
     ("transactions.view", "Voir les ventes, transactions et revenus", "Ventes"),
     ("reports.export", "Exporter les rapports (PDF, CSV)", "Ventes"),
     ("users.view", "Voir les utilisateurs inscrits", "Utilisateurs"),

@@ -45,8 +45,9 @@ class SeriesAdmin(admin.ModelAdmin):
 class EpisodeAdmin(admin.ModelAdmin):
     list_display = ["__str__", "number", "status", "is_published", "duration_seconds", "view_count"]
     list_filter = ["status", "is_published", "series"]
-    search_fields = ["series__title", "title"]
+    search_fields = ["series__title", "title", "bunny_video_id"]
     list_select_related = ["series"]
+    readonly_fields = ["bunny_thumbnail", "encode_progress", "source_filename", "video_updated_at", "view_count"]
 
 
 @admin.register(Banner)

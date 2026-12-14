@@ -119,11 +119,13 @@ class EpisodeQuerySet(models.QuerySet):
 
 class Episode(models.Model):
     STATUS_DRAFT = "draft"
+    STATUS_UPLOADING = "uploading"
     STATUS_ENCODING = "encoding"
     STATUS_READY = "ready"
     STATUS_ERROR = "error"
     STATUS_CHOICES = [
         (STATUS_DRAFT, "Brouillon"),
+        (STATUS_UPLOADING, "Envoi en cours"),
         (STATUS_ENCODING, "En encodage"),
         (STATUS_READY, "Prêt"),
         (STATUS_ERROR, "Erreur d'encodage"),
@@ -141,6 +143,15 @@ class Episode(models.Model):
         help_text="Chemin du master.m3u8 sur le CDN, ex. series/12/episodes/34/hls/master.m3u8",
     )
     status = models.CharField("statut vidéo", max_length=20, choices=STATUS_CHOICES, default=STATUS_DRAFT)
+    # Vidéo hébergée sur Bunny Stream (prioritaire sur hls_path quand elle est renseignée)
+    bunny_video_id = models.CharField(
+        "ID vidéo Bunny", max_length=64, blank=True, db_index=True,
+        help_text="Renseigné automatiquement lors de l'envoi depuis le tableau de bord.",
+    )
+    bunny_thumbnail = models.CharField("miniature Bunny", max_length=120, blank=True, editable=False)
+    encode_progress = models.PositiveSmallIntegerField("progression de l'encodage (%)", default=0, editable=False)
+    source_filename = models.CharField("fichier envoyé", max_length=255, blank=True, editable=False)
+    video_updated_at = models.DateTimeField("vidéo mise à jour le", null=True, blank=True, editable=False)
     is_published = models.BooleanField("publié", default=False)
     view_count = models.PositiveBigIntegerField("vues", default=0, editable=False)
     created_at = models.DateTimeField("créé le", auto_now_add=True)

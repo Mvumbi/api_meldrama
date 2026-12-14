@@ -2,6 +2,7 @@ from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path, re_path
 
+from apps.catalog.webhooks import BunnyWebhookView
 from config.media_serve import serve_media
 
 admin.site.site_header = "MelDrama — Administration"
@@ -17,6 +18,8 @@ urlpatterns = [
     # Tableau de bord d'administration (site web /admin) et mesure d'audience
     path("api/admin/", include("apps.backoffice.urls")),
     path("api/analytics/", include("apps.backoffice.analytics_urls")),
+    # Notifications de Bunny Stream (encodage des vidéos)
+    path("api/bunny/webhook/", BunnyWebhookView.as_view(), name="bunny-webhook"),
 ]
 
 if settings.SERVE_MEDIA:

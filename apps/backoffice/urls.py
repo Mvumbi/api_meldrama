@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import views
+from . import content_views, views
 
 app_name = "backoffice"
 
@@ -9,8 +9,15 @@ urlpatterns = [
     path("permissions/", views.PermissionsCatalogView.as_view(), name="permissions"),
     path("overview/", views.OverviewView.as_view(), name="overview"),
     path("audience/", views.AudienceView.as_view(), name="audience"),
-    path("series/", views.SeriesListView.as_view(), name="series"),
-    path("series/<int:pk>/", views.SeriesUpdateView.as_view(), name="series-detail"),
+    path("series/", content_views.SeriesCollectionView.as_view(), name="series"),
+    path("series/<int:pk>/", content_views.SeriesDetailView.as_view(), name="series-detail"),
+    path("series/<int:pk>/episodes/", content_views.EpisodeCollectionView.as_view(), name="series-episodes"),
+    path("categories/", content_views.CategoryListView.as_view(), name="categories"),
+    path("episodes/<int:pk>/", content_views.EpisodeDetailView.as_view(), name="episode-detail"),
+    path("episodes/<int:pk>/upload/", content_views.EpisodeUploadView.as_view(), name="episode-upload"),
+    path("episodes/<int:pk>/upload-failed/", content_views.EpisodeUploadFailedView.as_view(), name="episode-upload-failed"),
+    path("episodes/<int:pk>/refresh/", content_views.EpisodeRefreshView.as_view(), name="episode-refresh"),
+    path("video/config/", content_views.VideoConfigView.as_view(), name="video-config"),
     path("transactions/", views.TransactionListView.as_view(), name="transactions"),
     path("transactions/export.pdf", views.TransactionExportPDFView.as_view(), name="transactions-pdf"),
     path("transactions/export.csv", views.TransactionExportCSVView.as_view(), name="transactions-csv"),

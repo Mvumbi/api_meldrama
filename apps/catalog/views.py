@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 
 import re
 
+from . import bunny
 from .access import AccessContext
 from .recommendations import recommend, record_play
 from .models import Banner, Category, Episode, EpisodeView, Series
@@ -195,9 +196,13 @@ class EpisodePlayView(APIView):
                 status=http_status,
             )
         record_play(request.user, episode)
-        path = episode.hls_path.strip()
-        # Une URL complète (https://...) est utilisée telle quelle : pratique pour tester avant CloudFront.
-        hls_url = path if path.startswith(("https://", "http://")) else f"{settings.VIDEO_CDN_BASE_URL}/{path.lstrip('/')}"
+        if episode.bunny_video_id and bunny.cdn_hostname():
+            # Vidéo Bunny Stream : lien signé qui expire (playlist + segments du même dossier).
+            hls_url = bunny.playlist_url(episode.bunny_video_id)
+        else:
+            path = episode.hls_path.strip()
+            # Une URL complète (https://...) est utilisée telle quelle : pratique pour les tests.
+            hls_url = path if path.startswith(("https://", "http://")) else f"{settings.VIDEO_CDN_BASE_URL}/{path.lstrip('/')}"
         return Response(
             {
                 "episode_id": episode.id,
@@ -205,6 +210,8 @@ class EpisodePlayView(APIView):
                 "number": episode.number,
                 "duration_seconds": episode.duration_seconds,
                 "hls_url": hls_url,
+                # Durée de validité du lien (secondes) : le lecteur redemande un lien avant expiration.
+                "expires_in": settings.BUNNY_PLAY_TTL if episode.bunny_video_id else None,
                 # Jeton à renvoyer après quelques secondes de visionnage pour compter une vue.
                 "view_token": issue_view_token(request, episode),
             }

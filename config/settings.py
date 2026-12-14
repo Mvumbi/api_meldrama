@@ -127,6 +127,8 @@ REST_FRAMEWORK = {
         # Tableau de bord d'administration (par membre de l'équipe) et mesure d'audience (par IP)
         "admin": env("RATE_ADMIN", default="600/min"),
         "analytics_visit": env("RATE_ANALYTICS_VISIT", default="300/hour"),
+        # Notifications Bunny Stream (encodage des vidéos)
+        "bunny_webhook": env("RATE_BUNNY_WEBHOOK", default="300/min"),
     },
     # Nombre de proxys de confiance devant Django (ex. 1 derrière Nginx) pour lire la vraie IP.
     "NUM_PROXIES": env.int("NUM_PROXIES", default=None),
@@ -161,6 +163,20 @@ VIDEO_CDN_BASE_URL = env("VIDEO_CDN_BASE_URL", default="").rstrip("/")
 # Django sert lui-même les images envoyées (affiches, bannières) : en développement
 # ou tant qu'aucun stockage S3/CDN n'est branché. Mettre SERVE_MEDIA=False en production avec S3.
 SERVE_MEDIA = env.bool("SERVE_MEDIA", default=True)
+
+# ---------------------------------------------------------------- Vidéos Bunny Stream
+# Les clés restent ici (jamais envoyées au navigateur). Voir apps/catalog/bunny.py.
+BUNNY_STREAM_LIBRARY_ID = env("BUNNY_STREAM_LIBRARY_ID", default="")
+BUNNY_STREAM_API_KEY = env("BUNNY_STREAM_API_KEY", default="")
+BUNNY_STREAM_READONLY_KEY = env("BUNNY_STREAM_READONLY_KEY", default="")
+BUNNY_STREAM_CDN_HOSTNAME = env("BUNNY_STREAM_CDN_HOSTNAME", default="")
+BUNNY_STREAM_TOKEN_KEY = env("BUNNY_STREAM_TOKEN_KEY", default="")
+BUNNY_TIMEOUT = env.int("BUNNY_TIMEOUT", default=15)
+# Durée d'une autorisation d'envoi (secondes) et d'un lien de lecture signé
+BUNNY_UPLOAD_TTL = env.int("BUNNY_UPLOAD_TTL", default=6 * 3600)
+BUNNY_PLAY_TTL = env.int("BUNNY_PLAY_TTL", default=4 * 3600)
+# Taille maximale d'une vidéo envoyée depuis le tableau de bord (octets)
+BUNNY_MAX_UPLOAD_BYTES = env.int("BUNNY_MAX_UPLOAD_BYTES", default=4 * 1024 ** 3)
 
 # ---------------------------------------------------------------- Vues des épisodes
 # Une vue compte après VIEW_MIN_SECONDS de visionnage (ou la moitié d'un épisode très court),
