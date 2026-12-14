@@ -1,0 +1,594 @@
+"""API du tableau de bord d'administration (/api/admin/...) et mesure d'audience (/api/analytics/visit/).
+
+Chaque vue exige une permission précise du catalogue (voir permissions_catalog.py) et chaque
+action sensible est enregistrée dans le journal (AdminActionLog).
+"""
+
+import csv
+import secrets
+import string
+
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email
+from django.db import transaction as db_transaction
+from django.db.models import Count, Exists, OuterRef, Q, Subquery
+from django.http import HttpResponse
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+from rest_framework_simplejwt.authentication import JWTAuthentication
+
+from apps.catalog.models import Series, WatchProgress
+from apps.payments.models import Transaction
+from apps.subscriptions.models import Subscription
+
+from . import stats
+from .access import AdminThrottle, HasAdminPermission, log_action, staff_member, user_permissions
+from .models import AdminActionLog, Role, StaffMember, Visit
+from .permissions_catalog import ALL_CODES, catalog_as_list, clean_codes
+from .reports import build_transactions_pdf
+from .tracking import record_visit
+
+User = get_user_model()
+
+
+def absolutize_covers(request, rows):
+    """Les affiches sont servies par l'API : adresse complète pour le site web."""
+    for row in rows:
+        cover = row.get("cover")
+        if cover and cover.startswith("/"):
+            row["cover"] = request.build_absolute_uri(cover)
+    return rows
+
+
+class AdminPagination(PageNumberPagination):
+    page_size = 25
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+class AdminAPIView(APIView):
+    permission_classes = [HasAdminPermission]
+    throttle_classes = [AdminThrottle]
+    required_permission = None
+
+    def paginate(self, request, queryset, serialize):
+        paginator = AdminPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        return paginator.get_paginated_response([serialize(obj) for obj in page])
+
+
+def _iso(dt):
+    return dt.isoformat() if dt else None
+
+
+def _role_dict(role: Role, members_count=None):
+    return {
+        "id": role.pk,
+        "name": role.name,
+        "description": role.description,
+        "permissions": clean_codes(role.permissions),
+        "is_system": role.is_system,
+        "members_count": members_count if members_count is not None else role.members.count(),
+        "updated_at": _iso(role.updated_at),
+    }
+
+
+# ======================================================================== Mesure d'audience
+class OptionalJWTAuthentication(JWTAuthentication):
+    """Un jeton invalide ou expiré ne bloque pas la mesure d'audience : la visite reste anonyme."""
+
+    def authenticate(self, request):
+        try:
+            return super().authenticate(request)
+        except Exception:
+            return None
+
+
+class VisitView(APIView):
+    authentication_classes = [OptionalJWTAuthentication]
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "analytics_visit"
+
+    def post(self, request):
+        data = request.data if isinstance(request.data, dict) else {}
+        record_visit(request, data)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ======================================================================== Session de l'admin
+class MeView(AdminAPIView):
+    def get(self, request):
+        user = request.user
+        member = staff_member(user)
+        perms = sorted(user_permissions(user))
+        return Response({
+            "id": user.pk,
+            "email": user.email,
+            "full_name": user.full_name,
+            "is_superuser": user.is_superuser,
+            "role": member.role.name if member else ("Super administrateur" if user.is_superuser else ""),
+            "permissions": perms,
+        })
+
+
+class PermissionsCatalogView(AdminAPIView):
+    def get(self, request):
+        return Response(catalog_as_list())
+
+
+# ======================================================================== Statistiques
+class OverviewView(AdminAPIView):
+    required_permission = "dashboard.view"
+
+    def get(self, request):
+        period = stats.parse_period(request.query_params)
+        data = stats.overview(period)
+        absolutize_covers(request, data["top_series"])
+        perms = user_permissions(request.user)
+        # Montants et transactions visibles seulement avec la permission « ventes ».
+        if "transactions.view" not in perms:
+            data["kpis"]["revenue"] = []
+            data["charts"]["revenue"] = []
+            data["revenue_by_series"] = []
+            data["recent_transactions"] = []
+        return Response(data)
+
+
+class AudienceView(AdminAPIView):
+    required_permission = "analytics.view"
+
+    def get(self, request):
+        return Response(stats.audience(stats.parse_period(request.query_params)))
+
+
+# ======================================================================== Séries
+class SeriesListView(AdminAPIView):
+    required_permission = "series.view"
+
+    def get(self, request):
+        period = stats.parse_period(request.query_params)
+        rows = stats.series_table(
+            period,
+            search=(request.query_params.get("search") or "").strip()[:100],
+            ordering=request.query_params.get("ordering") or "views",
+        )
+        absolutize_covers(request, rows)
+        if "transactions.view" not in user_permissions(request.user):
+            for row in rows:
+                row["revenue_period"] = []
+                row["sales_period"] = None
+        return Response({"period": period.as_dict(), "results": rows})
+
+
+class SeriesUpdateView(AdminAPIView):
+    required_permission = "series.manage"
+
+    def patch(self, request, pk):
+        series = get_object_or_404(Series, pk=pk)
+        if "is_published" not in request.data:
+            return Response({"detail": "Rien à modifier."}, status=400)
+        value = bool(request.data.get("is_published"))
+        if series.is_published != value:
+            series.is_published = value
+            series.save(update_fields=["is_published", "updated_at"])
+            log_action(request, "series.publish" if value else "series.unpublish", series)
+        return Response({"id": series.pk, "is_published": series.is_published})
+
+
+# ======================================================================== Transactions
+def _filters_label(params) -> str:
+    parts = []
+    labels = dict(Transaction.STATUS_CHOICES)
+    if params.get("status") in labels:
+        parts.append(f"statut « {labels[params['status']]} »")
+    if params.get("method"):
+        parts.append(f"moyen « {dict(Transaction.METHOD_CHOICES).get(params['method'], params['method'])} »")
+    if params.get("country"):
+        parts.append(f"pays {params['country'].upper()[:2]}")
+    if params.get("currency"):
+        parts.append(f"devise {params['currency'].upper()[:3]}")
+    if params.get("search"):
+        parts.append(f"recherche « {params['search'][:40]} »")
+    return ", ".join(parts) or "aucun"
+
+
+def _period_label(period) -> str:
+    return f"du {period.start:%d/%m/%Y} au {period.end:%d/%m/%Y}"
+
+
+class TransactionListView(AdminAPIView):
+    required_permission = "transactions.view"
+
+    def get(self, request):
+        period = stats.parse_period(request.query_params)
+        qs = stats.filter_transactions(request.query_params, period)
+        summary = {
+            "count": qs.count(),
+            "completed": qs.filter(status=Transaction.STATUS_COMPLETED).count(),
+            "revenue": stats.revenue_by_currency(qs.filter(status=Transaction.STATUS_COMPLETED)),
+        }
+        response = self.paginate(request, qs, stats.transaction_row)
+        response.data["summary"] = summary
+        response.data["period"] = period.as_dict()
+        return response
+
+
+class TransactionExportPDFView(AdminAPIView):
+    required_permission = ["transactions.view", "reports.export"]
+
+    def get(self, request):
+        period = stats.parse_period(request.query_params)
+        qs = stats.filter_transactions(request.query_params, period)
+        try:
+            pdf = build_transactions_pdf(
+                qs,
+                period_label=_period_label(period),
+                filters_label=_filters_label(request.query_params),
+                generated_by=request.user.full_name or request.user.email,
+            )
+        except ImportError:
+            return Response(
+                {"detail": "Export PDF indisponible : installez le paquet « reportlab » sur le serveur."},
+                status=503,
+            )
+        log_action(request, "report.pdf", target_type="transactions",
+                   target_repr=_period_label(period), details={"filters": _filters_label(request.query_params)})
+        filename = f"meldrama-transactions-{period.start:%Y%m%d}-{period.end:%Y%m%d}.pdf"
+        response = HttpResponse(pdf, content_type="application/pdf")
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        response["Cache-Control"] = "no-store"
+        return response
+
+
+class TransactionExportCSVView(AdminAPIView):
+    required_permission = ["transactions.view", "reports.export"]
+
+    def get(self, request):
+        period = stats.parse_period(request.query_params)
+        qs = stats.filter_transactions(request.query_params, period)[:20000]
+        response = HttpResponse(content_type="text/csv; charset=utf-8")
+        filename = f"meldrama-transactions-{period.start:%Y%m%d}-{period.end:%Y%m%d}.csv"
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        response["Cache-Control"] = "no-store"
+        response.write("﻿")  # Excel ouvre correctement les accents
+        writer = csv.writer(response, delimiter=";")
+        writer.writerow(["Date", "Payée le", "Client", "Email", "Offre", "Série", "Moyen", "Opérateur", "Pays",
+                         "Montant", "Devise", "Frais", "Net", "Statut", "Référence GeniusPay", "Identifiant"])
+        for t in qs:
+            writer.writerow([
+                timezone.localtime(t.created_at).strftime("%d/%m/%Y %H:%M"),
+                timezone.localtime(t.completed_at).strftime("%d/%m/%Y %H:%M") if t.completed_at else "",
+                _csv_safe(t.user.full_name), _csv_safe(t.user.email), _csv_safe(t.plan.name if t.plan_id else ""),
+                _csv_safe(t.series.title if t.series_id else ""), t.get_method_display(),
+                _csv_safe(t.operator.name if t.operator_id else ""),
+                (t.country.code if t.country_id else t.country_code) or "",
+                t.amount, t.currency, t.fees if t.fees is not None else "", t.net_amount if t.net_amount is not None else "",
+                t.get_status_display(), t.reference, t.public_id,
+            ])
+        log_action(request, "report.csv", target_type="transactions", target_repr=_period_label(period))
+        return response
+
+
+def _csv_safe(value) -> str:
+    """Empêche l'injection de formules dans Excel (cellules commençant par = + - @)."""
+    text = str(value or "")
+    return f"'{text}" if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+# ======================================================================== Utilisateurs
+def _latest_visit(field):
+    return Subquery(
+        Visit.objects.filter(user=OuterRef("pk")).exclude(**{field: ""}).order_by("-last_seen").values(field)[:1]
+    )
+
+
+class UserListView(AdminAPIView):
+    required_permission = "users.view"
+
+    def get(self, request):
+        now = timezone.now()
+        qs = User.objects.annotate(
+            is_subscribed=Exists(Subscription.objects.active(now).filter(user=OuterRef("pk"))),
+            purchases=Count("transactions", filter=Q(transactions__status=Transaction.STATUS_COMPLETED), distinct=True),
+            last_country=_latest_visit("country_code"),
+            last_city=_latest_visit("city"),
+            last_device=_latest_visit("device_type"),
+        ).select_related("staff_profile__role")
+        search = (request.query_params.get("search") or "").strip()[:100]
+        if search:
+            qs = qs.filter(Q(email__icontains=search) | Q(full_name__icontains=search) | Q(phone__icontains=search))
+        flt = request.query_params.get("filter")
+        if flt == "subscribed":
+            qs = qs.filter(is_subscribed=True)
+        elif flt == "inactive":
+            qs = qs.filter(is_active=False)
+        elif flt == "staff":
+            qs = qs.filter(Q(staff_profile__isnull=False) | Q(is_superuser=True))
+        ordering = {"recent": "-date_joined", "oldest": "date_joined", "login": "-last_login",
+                    "purchases": "-purchases"}.get(request.query_params.get("ordering"), "-date_joined")
+        return self.paginate(request, qs.order_by(ordering, "-pk"), _user_row)
+
+
+def _user_row(u):
+    try:
+        member = u.staff_profile
+    except StaffMember.DoesNotExist:
+        member = None
+    return {
+        "id": u.pk, "email": u.email, "full_name": u.full_name, "phone": stats.mask_phone(u.phone),
+        "date_joined": _iso(u.date_joined), "last_login": _iso(u.last_login), "is_active": u.is_active,
+        "is_subscribed": getattr(u, "is_subscribed", False), "purchases": getattr(u, "purchases", 0),
+        "country_code": getattr(u, "last_country", "") or "", "city": getattr(u, "last_city", "") or "",
+        "device_type": getattr(u, "last_device", "") or "",
+        "role": "Super administrateur" if u.is_superuser else (member.role.name if member else ""),
+    }
+
+
+class UserDetailView(AdminAPIView):
+    required_permission = {"GET": "users.view", "PATCH": "users.manage"}
+
+    def get(self, request, pk):
+        u = get_object_or_404(User.objects.select_related("staff_profile__role"), pk=pk)
+        now = timezone.now()
+        subs = Subscription.objects.filter(user=u).select_related("plan").order_by("-start_at")[:20]
+        txs = Transaction.objects.filter(user=u).select_related("plan", "series", "operator", "country").order_by("-created_at")[:20]
+        visits = Visit.objects.filter(user=u).order_by("-last_seen")[:15]
+        perms = user_permissions(request.user)
+        data = _user_row(u)
+        data["phone"] = u.phone if "users.manage" in perms else stats.mask_phone(u.phone)
+        data["is_subscribed"] = Subscription.objects.active(now).filter(user=u).exists()
+        data["subscriptions"] = [
+            {"plan": s.plan.name, "start_at": _iso(s.start_at), "end_at": _iso(s.end_at), "source": s.get_source_display(),
+             "amount_paid": s.amount_paid, "active": s.start_at <= now < s.end_at}
+            for s in subs
+        ]
+        data["transactions"] = [stats.transaction_row(t) for t in txs] if "transactions.view" in perms else []
+        data["visits"] = [
+            {"day": v.day.isoformat(), "platform": v.platform, "country_code": v.country_code, "city": v.city,
+             "device_type": v.device_type, "os": v.os, "browser": v.browser, "pageviews": v.pageviews}
+            for v in visits
+        ]
+        data["series_started"] = WatchProgress.objects.filter(user=u).count()
+        return Response(data)
+
+    def patch(self, request, pk):
+        u = get_object_or_404(User, pk=pk)
+        if "is_active" not in request.data:
+            return Response({"detail": "Rien à modifier."}, status=400)
+        if u.pk == request.user.pk:
+            return Response({"detail": "Vous ne pouvez pas désactiver votre propre compte."}, status=400)
+        if u.is_superuser or StaffMember.objects.filter(user=u).exists():
+            return Response({"detail": "Ce compte appartient à l'équipe : gérez-le depuis la page Équipe."}, status=403)
+        value = bool(request.data.get("is_active"))
+        if u.is_active != value:
+            u.is_active = value
+            u.save(update_fields=["is_active"])
+            log_action(request, "user.activate" if value else "user.deactivate", u)
+        return Response({"id": u.pk, "is_active": u.is_active})
+
+
+# ======================================================================== Rôles
+def _check_grantable(request, codes) -> str | None:
+    """Anti-escalade : on ne peut donner que des permissions qu'on possède soi-même."""
+    if request.user.is_superuser:
+        return None
+    mine = user_permissions(request.user)
+    missing = set(codes) - set(mine)
+    if missing:
+        return "Vous ne pouvez pas attribuer des permissions que vous n'avez pas vous-même."
+    return None
+
+
+class RoleListView(AdminAPIView):
+    required_permission = {"GET": "staff.manage", "POST": "roles.manage"}
+
+    def get(self, request):
+        roles = Role.objects.annotate(n=Count("members"))
+        return Response([_role_dict(r, r.n) for r in roles])
+
+    def post(self, request):
+        name = str(request.data.get("name") or "").strip()[:60]
+        if len(name) < 2:
+            return Response({"name": ["Donnez un nom au rôle (2 caractères minimum)."]}, status=400)
+        if Role.objects.filter(name__iexact=name).exists():
+            return Response({"name": ["Un rôle porte déjà ce nom."]}, status=400)
+        codes = clean_codes(request.data.get("permissions"))
+        if not codes:
+            return Response({"permissions": ["Choisissez au moins une permission."]}, status=400)
+        if error := _check_grantable(request, codes):
+            return Response({"detail": error}, status=403)
+        role = Role.objects.create(
+            name=name, description=str(request.data.get("description") or "")[:255], permissions=codes,
+        )
+        log_action(request, "role.create", role, {"permissions": codes})
+        return Response(_role_dict(role, 0), status=201)
+
+
+class RoleDetailView(AdminAPIView):
+    required_permission = "roles.manage"
+
+    def patch(self, request, pk):
+        role = get_object_or_404(Role, pk=pk)
+        if role.is_system and not request.user.is_superuser:
+            return Response({"detail": "Seul un super administrateur peut modifier ce rôle système."}, status=403)
+        member = staff_member(request.user)
+        if member and member.role_id == role.pk and not request.user.is_superuser:
+            return Response({"detail": "Vous ne pouvez pas modifier votre propre rôle."}, status=403)
+        changes = {}
+        if "name" in request.data:
+            name = str(request.data.get("name") or "").strip()[:60]
+            if len(name) < 2:
+                return Response({"name": ["Donnez un nom au rôle (2 caractères minimum)."]}, status=400)
+            if Role.objects.filter(name__iexact=name).exclude(pk=role.pk).exists():
+                return Response({"name": ["Un rôle porte déjà ce nom."]}, status=400)
+            changes["name"] = [role.name, name]
+            role.name = name
+        if "description" in request.data:
+            role.description = str(request.data.get("description") or "")[:255]
+        if "permissions" in request.data:
+            codes = clean_codes(request.data.get("permissions"))
+            if not codes:
+                return Response({"permissions": ["Choisissez au moins une permission."]}, status=400)
+            if error := _check_grantable(request, codes):
+                return Response({"detail": error}, status=403)
+            changes["permissions"] = [role.permissions, codes]
+            role.permissions = codes
+        role.save()
+        log_action(request, "role.update", role, changes)
+        return Response(_role_dict(role))
+
+    def delete(self, request, pk):
+        role = get_object_or_404(Role, pk=pk)
+        if role.is_system:
+            return Response({"detail": "Ce rôle système ne peut pas être supprimé."}, status=403)
+        if role.members.exists():
+            return Response({"detail": "Ce rôle est encore attribué : changez d'abord le rôle de ses membres."}, status=400)
+        log_action(request, "role.delete", role)
+        role.delete()
+        return Response(status=204)
+
+
+# ======================================================================== Équipe
+def _member_dict(user, member):
+    return {
+        "user_id": user.pk,
+        "email": user.email,
+        "full_name": user.full_name,
+        "is_superuser": user.is_superuser,
+        "role": {"id": member.role.pk, "name": member.role.name} if member else None,
+        "is_active": (member.is_active if member else True) and user.is_active,
+        "added_at": _iso(member.created_at) if member else _iso(user.date_joined),
+        "added_by": (member.created_by.email if member and member.created_by else ""),
+        "last_login": _iso(user.last_login),
+    }
+
+
+def _random_password(length=14) -> str:
+    alphabet = string.ascii_letters + string.digits + "@#%+=?!"
+    while True:
+        pwd = "".join(secrets.choice(alphabet) for _ in range(length))
+        if any(c.islower() for c in pwd) and any(c.isupper() for c in pwd) and any(c.isdigit() for c in pwd):
+            return pwd
+
+
+class StaffListView(AdminAPIView):
+    required_permission = "staff.manage"
+
+    def get(self, request):
+        members = StaffMember.objects.select_related("user", "role", "created_by")
+        rows = [_member_dict(m.user, m) for m in members]
+        member_ids = {m.user_id for m in members}
+        for su in User.objects.filter(is_superuser=True).exclude(pk__in=member_ids):
+            rows.insert(0, _member_dict(su, None))
+        return Response(rows)
+
+    def post(self, request):
+        email = str(request.data.get("email") or "").strip().lower()[:254]
+        full_name = str(request.data.get("full_name") or "").strip()[:150]
+        password = str(request.data.get("password") or "")
+        role_id = request.data.get("role_id")
+        try:
+            validate_email(email)
+        except DjangoValidationError:
+            return Response({"email": ["Adresse email invalide."]}, status=400)
+        role = Role.objects.filter(pk=role_id).first() if str(role_id or "").isdigit() else None
+        if not role:
+            return Response({"role_id": ["Choisissez un rôle."]}, status=400)
+        if error := _check_grantable(request, role.permissions):
+            return Response({"detail": error}, status=403)
+
+        generated = ""
+        with db_transaction.atomic():
+            user = User.objects.select_for_update().filter(email=email).first()
+            created = user is None
+            if user:
+                if user.is_superuser or StaffMember.objects.filter(user=user).exists():
+                    return Response({"email": ["Cette personne fait déjà partie de l'équipe."]}, status=400)
+                if not user.is_active:
+                    return Response({"email": ["Ce compte est désactivé : réactivez-le d'abord."]}, status=400)
+            else:
+                if not password:
+                    password = generated = _random_password()
+                candidate = User(email=email, full_name=full_name)
+                try:
+                    validate_password(password, user=candidate)
+                except DjangoValidationError as exc:
+                    return Response({"password": list(exc.messages)}, status=400)
+                user = User.objects.create_user(email=email, password=password, full_name=full_name)
+            member = StaffMember.objects.create(user=user, role=role, created_by=request.user)
+        log_action(request, "staff.add", user, {"role": role.name, "new_account": created})
+        data = _member_dict(user, member)
+        data["created_account"] = created
+        if generated:
+            # Affiché une seule fois à l'administrateur, jamais enregistré en clair.
+            data["temporary_password"] = generated
+        return Response(data, status=201)
+
+
+class StaffDetailView(AdminAPIView):
+    required_permission = "staff.manage"
+
+    def _get(self, request, user_id):
+        member = get_object_or_404(StaffMember.objects.select_related("user", "role"), user_id=user_id)
+        if member.user_id == request.user.pk:
+            return None, Response({"detail": "Vous ne pouvez pas modifier votre propre accès."}, status=403)
+        if member.user.is_superuser and not request.user.is_superuser:
+            return None, Response({"detail": "Seul un super administrateur peut modifier ce compte."}, status=403)
+        if not request.user.is_superuser and _check_grantable(request, member.role.permissions):
+            return None, Response({"detail": "Ce membre a plus de droits que vous : action impossible."}, status=403)
+        return member, None
+
+    def patch(self, request, user_id):
+        member, error = self._get(request, user_id)
+        if error:
+            return error
+        changes = {}
+        if "role_id" in request.data:
+            role = Role.objects.filter(pk=request.data.get("role_id")).first() \
+                if str(request.data.get("role_id") or "").isdigit() else None
+            if not role:
+                return Response({"role_id": ["Rôle introuvable."]}, status=400)
+            if err := _check_grantable(request, role.permissions):
+                return Response({"detail": err}, status=403)
+            changes["role"] = [member.role.name, role.name]
+            member.role = role
+        if "is_active" in request.data:
+            member.is_active = bool(request.data.get("is_active"))
+            changes["is_active"] = member.is_active
+        member.save()
+        log_action(request, "staff.update", member.user, changes)
+        return Response(_member_dict(member.user, member))
+
+    def delete(self, request, user_id):
+        member, error = self._get(request, user_id)
+        if error:
+            return error
+        user = member.user
+        log_action(request, "staff.remove", user, {"role": member.role.name})
+        member.delete()
+        return Response(status=204)
+
+
+# ======================================================================== Journal
+class AuditLogView(AdminAPIView):
+    required_permission = "audit.view"
+
+    def get(self, request):
+        qs = AdminActionLog.objects.select_related("actor")
+        action = request.query_params.get("action")
+        if action:
+            qs = qs.filter(action__startswith=action[:40])
+        return self.paginate(request, qs, lambda a: {
+            "id": a.pk, "created_at": _iso(a.created_at), "action": a.action,
+            "actor": a.actor.email if a.actor else "—", "target_type": a.target_type,
+            "target": a.target_repr, "details": a.details, "ip": a.ip_address,
+        })

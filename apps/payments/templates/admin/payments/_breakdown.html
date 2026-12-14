@@ -1,0 +1,3 @@
+{% load humanize_fr %}<div class="md-box"><h3>{{ title }}</h3>
+{% if rows %}<table>{% for r in rows %}<tr><td>{{ r.label }}<div class="md-bar"><i style="width:{{ r.share }}%"></i></div></td><td class="n">{{ r.revenue|money }}<div class="md-muted">{{ r.count }} vente(s) · {{ r.share }} %</div></td></tr>{% endfor %}</table>
+{% else %}<p class="md-muted">Aucune vente sur cette période.</p>{% endif %}</div>

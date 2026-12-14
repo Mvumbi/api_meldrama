@@ -1,0 +1,98 @@
+import secrets
+from datetime import timedelta
+
+from django.conf import settings
+from django.contrib.auth.base_user import AbstractBaseUser
+from django.contrib.auth.hashers import check_password, make_password
+from django.contrib.auth.models import PermissionsMixin
+from django.db import models
+from django.utils import timezone
+
+from .managers import UserManager
+
+
+class User(AbstractBaseUser, PermissionsMixin):
+    email = models.EmailField("adresse email", unique=True)
+    full_name = models.CharField("nom complet", max_length=150, blank=True)
+    phone = models.CharField(
+        "téléphone",
+        max_length=20,
+        blank=True,
+        help_text="Format international, ex. +242061234567. Utilisé pour le paiement Mobile Money.",
+    )
+    is_active = models.BooleanField("actif", default=True)
+    is_staff = models.BooleanField("accès à l'administration", default=False)
+    date_joined = models.DateTimeField("date d'inscription", default=timezone.now)
+
+    objects = UserManager()
+
+    USERNAME_FIELD = "email"
+    EMAIL_FIELD = "email"
+    REQUIRED_FIELDS = []
+
+    class Meta:
+        verbose_name = "utilisateur"
+        verbose_name_plural = "utilisateurs"
+        ordering = ["-date_joined"]
+
+    def __str__(self):
+        return self.email
+
+    def save(self, *args, **kwargs):
+        if self.email:
+            self.email = self.email.strip().lower()
+        super().save(*args, **kwargs)
+
+
+class PasswordResetCode(models.Model):
+    """Code à 6 chiffres envoyé par email. Seule une empreinte (hash) est stockée."""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="password_reset_codes")
+    code_hash = models.CharField(max_length=128)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = "code de réinitialisation"
+        verbose_name_plural = "codes de réinitialisation"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Code pour {self.user} ({self.created_at:%d/%m/%Y %H:%M})"
+
+    @classmethod
+    def issue_for(cls, user):
+        """Invalide les anciens codes et en crée un nouveau. Retourne (objet, code en clair)."""
+        now = timezone.now()
+        cls.objects.filter(user=user, used_at__isnull=True).update(used_at=now)
+        raw_code = f"{secrets.randbelow(1_000_000):06d}"
+        obj = cls.objects.create(
+            user=user,
+            code_hash=make_password(raw_code),
+            expires_at=now + timedelta(minutes=settings.PASSWORD_RESET_CODE_TTL_MINUTES),
+        )
+        return obj, raw_code
+
+    @property
+    def is_usable(self):
+        return (
+            self.used_at is None
+            and self.expires_at > timezone.now()
+            and self.attempts < settings.PASSWORD_RESET_MAX_ATTEMPTS
+        )
+
+    def check_code(self, raw_code):
+        """Vérifie le code et compte la tentative en cas d'échec."""
+        if not self.is_usable:
+            return False
+        if check_password(raw_code, self.code_hash):
+            return True
+        self.attempts += 1
+        self.save(update_fields=["attempts"])
+        return False
+
+    def mark_used(self):
+        self.used_at = timezone.now()
+        self.save(update_fields=["used_at"])

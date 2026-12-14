@@ -1,0 +1,83 @@
+"""Contrôle d'accès du tableau de bord.
+
+- Un super-utilisateur Django a toutes les permissions.
+- Un membre de l'équipe actif a les permissions de son rôle.
+- Tous les autres comptes n'ont aucun accès (réponse 403).
+
+Le front-end n'est jamais la source de vérité : chaque vue vérifie la permission ici.
+"""
+
+from rest_framework.permissions import BasePermission
+from rest_framework.throttling import UserRateThrottle
+
+from .models import AdminActionLog, StaffMember
+from .permissions_catalog import ALL_CODES
+
+
+def staff_member(user):
+    if not user or not user.is_authenticated:
+        return None
+    try:
+        member = user.staff_profile
+    except StaffMember.DoesNotExist:
+        return None
+    return member if member.is_active else None
+
+
+def user_permissions(user) -> frozenset:
+    if not user or not user.is_authenticated or not user.is_active:
+        return frozenset()
+    if user.is_superuser:
+        return ALL_CODES
+    member = staff_member(user)
+    if not member:
+        return frozenset()
+    return member.role.permission_set
+
+
+def has_dashboard_access(user) -> bool:
+    return bool(user_permissions(user))
+
+
+class AdminThrottle(UserRateThrottle):
+    scope = "admin"
+
+
+class HasAdminPermission(BasePermission):
+    """Vérifie `required_permission` (ou un dictionnaire par méthode HTTP) sur la vue."""
+
+    message = "Vous n'avez pas l'autorisation d'accéder à cette partie du tableau de bord."
+
+    def has_permission(self, request, view):
+        perms = user_permissions(request.user)
+        if not perms:
+            return False
+        required = getattr(view, "required_permission", None)
+        if isinstance(required, dict):
+            required = required.get(request.method, required.get("*"))
+        if required is None:
+            return True
+        if isinstance(required, (list, tuple, set)):
+            return all(code in perms for code in required)
+        return required in perms
+
+
+def client_ip(request):
+    ip = request.META.get("REMOTE_ADDR", "")
+    return ip or None
+
+
+def log_action(request, action, target=None, details=None, target_type="", target_repr=""):
+    """Enregistre une action sensible dans le journal (qui, quoi, sur quoi, quand, depuis où)."""
+    if target is not None:
+        target_type = target_type or target._meta.model_name
+        target_repr = target_repr or str(target)
+    AdminActionLog.objects.create(
+        actor=request.user if request.user.is_authenticated else None,
+        action=action,
+        target_type=target_type[:40],
+        target_id=str(getattr(target, "pk", "") or "")[:64],
+        target_repr=str(target_repr)[:200],
+        details=details or {},
+        ip_address=client_ip(request),
+    )

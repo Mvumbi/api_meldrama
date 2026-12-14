@@ -1,0 +1,73 @@
+{% extends "admin/base_site.html" %}
+{% load humanize_fr %}
+{% block extrastyle %}{{ block.super }}
+<style>
+  .md-wrap{max-width:1180px}
+  .md-filters{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 18px;align-items:center}
+  .md-filters a{padding:6px 12px;border-radius:16px;border:1px solid var(--hairline-color);text-decoration:none;color:var(--body-fg)}
+  .md-filters a.on{background:#E0262B;border-color:#E0262B;color:#fff}
+  .md-filters span{margin:0 6px 0 12px;color:var(--body-quiet-color)}
+  .md-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:18px}
+  .md-card{border:1px solid var(--hairline-color);border-radius:12px;padding:14px 16px;background:var(--body-bg)}
+  .md-card small{color:var(--body-quiet-color);display:block;margin-bottom:6px}
+  .md-card b{font-size:22px}
+  .md-card.main{border-color:#E0262B}
+  .md-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px}
+  .md-box{border:1px solid var(--hairline-color);border-radius:12px;padding:14px 16px}
+  .md-box h3{margin:0 0 10px;font-size:15px}
+  .md-box table{width:100%}
+  .md-box td{padding:5px 4px;border-bottom:1px solid var(--hairline-color)}
+  .md-box td.n{text-align:right;white-space:nowrap}
+  .md-bar{height:6px;background:var(--hairline-color);border-radius:3px;margin-top:3px}
+  .md-bar i{display:block;height:6px;border-radius:3px;background:#E0262B}
+  .md-chart{display:flex;align-items:flex-end;gap:3px;height:140px;margin-top:8px}
+  .md-chart div{flex:1;background:#E0262B;border-radius:3px 3px 0 0;min-width:4px}
+  .md-muted{color:var(--body-quiet-color);font-size:12px}
+</style>
+{% endblock %}
+{% block breadcrumbs %}<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Accueil</a> › Paiements › Revenus</div>{% endblock %}
+{% block content %}
+<div class="md-wrap">
+  <div class="md-filters">
+    <span>Période</span>
+    {% for code, label in periods %}<a class="{% if code == period %}on{% endif %}" href="?period={{ code }}&env={{ env }}">{{ label }}</a>{% endfor %}
+    <span>Environnement</span>
+    {% for code, label in environments %}<a class="{% if code == env %}on{% endif %}" href="?period={{ period }}&env={{ code }}">{{ label }}</a>{% endfor %}
+  </div>
+
+  <div class="md-cards">
+    {% for label, value in quick %}<div class="md-card"><small>{{ label }}</small><b>{{ value|money }}</b> {{ currency }}</div>{% endfor %}
+  </div>
+
+  <div class="md-cards">
+    <div class="md-card main"><small>Encaissé (période)</small><b>{{ totals.revenue|money }}</b> {{ currency }}</div>
+    <div class="md-card"><small>Frais GeniusPay</small><b>{{ totals.fees|money }}</b> {{ currency }}</div>
+    <div class="md-card"><small>Net reçu</small><b>{{ totals.net|money }}</b> {{ currency }}</div>
+    <div class="md-card"><small>Abonnements vendus</small><b>{{ totals.count }}</b></div>
+    <div class="md-card"><small>Abonnés payants</small><b>{{ totals.subscribers }}</b></div>
+    <div class="md-card"><small>Panier moyen</small><b>{{ totals.average|money }}</b></div>
+    <div class="md-card"><small>Taux de réussite</small><b>{{ totals.conversion }} %</b><div class="md-muted">{{ totals.count }} payés sur {{ totals.attempts }} tentatives</div></div>
+    <div class="md-card"><small>Remboursé</small><b>{{ refunded.revenue|money }}</b><div class="md-muted">{{ refunded.count }} remboursement(s)</div></div>
+  </div>
+
+  <div class="md-box" style="margin-bottom:16px">
+    <h3>Encaissements des 30 derniers jours</h3>
+    {% if daily %}
+      <div class="md-chart">{% for d in daily %}<div style="height:{{ d.height }}%" title="{{ d.day|date:'d/m' }} : {{ d.revenue|money }} {{ currency }} ({{ d.count }})"></div>{% endfor %}</div>
+      <div class="md-muted">Survole une barre pour voir le montant du jour.</div>
+    {% else %}<p class="md-muted">Aucun paiement sur cette période.</p>{% endif %}
+  </div>
+
+  <div class="md-grid">
+    {% include "admin/payments/_breakdown.html" with title="Par série (série d'où l'abonnement a été acheté)" rows=by_series %}
+    {% include "admin/payments/_breakdown.html" with title="Par offre" rows=by_plan %}
+    {% include "admin/payments/_breakdown.html" with title="Par pays" rows=by_country %}
+    {% include "admin/payments/_breakdown.html" with title="Par opérateur / moyen" rows=by_operator %}
+    {% include "admin/payments/_breakdown.html" with title="Par passerelle" rows=by_gateway %}
+    <div class="md-box"><h3>Tentatives par statut (période)</h3><table>
+      {% for label, n, color in status_counts %}<tr><td><b style="color:{{ color }}">{{ label }}</b></td><td class="n">{{ n }}</td></tr>{% endfor %}
+    </table></div>
+  </div>
+  <p class="md-muted" style="margin-top:16px">Montants en {{ currency }} (= XOF). Seules les transactions confirmées par GeniusPay sont comptées. Détail complet : Paiements › Transactions.</p>
+</div>
+{% endblock %}
