@@ -159,6 +159,9 @@ class Transaction(models.Model):
 
     amount = models.PositiveIntegerField("montant")
     currency = models.CharField("devise", max_length=3, default="XAF")
+    # Prix affiché au client et taux utilisé au moment du paiement (preuve du calcul du montant).
+    amount_usd = models.DecimalField("prix en dollars", max_digits=7, decimal_places=2, null=True, blank=True)
+    usd_rate = models.DecimalField("taux appliqué (1 $ = … F)", max_digits=8, decimal_places=2, null=True, blank=True)
     fees = models.PositiveIntegerField("frais", null=True, blank=True)
     net_amount = models.PositiveIntegerField("net encaissé", null=True, blank=True)
     amount_received = models.PositiveIntegerField("montant confirmé", null=True, blank=True)
@@ -218,6 +221,7 @@ class TransactionEvent(models.Model):
     SUBSCRIPTION_GRANTED = "subscription_granted"
     SUBSCRIPTION_REVOKED = "subscription_revoked"
     AMOUNT_MISMATCH = "amount_mismatch"
+    VERIFICATION_FAILED = "verification_failed"
     EXPIRED = "expired"
     TYPE_CHOICES = [
         (CREATED, "Créée"),
@@ -229,6 +233,7 @@ class TransactionEvent(models.Model):
         (SUBSCRIPTION_GRANTED, "Abonnement activé"),
         (SUBSCRIPTION_REVOKED, "Abonnement retiré"),
         (AMOUNT_MISMATCH, "Montant incorrect"),
+        (VERIFICATION_FAILED, "Vérification refusée"),
         (EXPIRED, "Expirée"),
     ]
 

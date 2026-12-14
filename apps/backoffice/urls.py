@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import content_views, views
+from . import content_views, pricing_views, views
 
 app_name = "backoffice"
 
@@ -18,6 +18,8 @@ urlpatterns = [
     path("episodes/<int:pk>/upload-failed/", content_views.EpisodeUploadFailedView.as_view(), name="episode-upload-failed"),
     path("episodes/<int:pk>/refresh/", content_views.EpisodeRefreshView.as_view(), name="episode-refresh"),
     path("video/config/", content_views.VideoConfigView.as_view(), name="video-config"),
+    path("pricing/", pricing_views.PricingView.as_view(), name="pricing"),
+    path("pricing/plans/<slug:code>/", pricing_views.PlanPriceView.as_view(), name="pricing-plan"),
     path("transactions/", views.TransactionListView.as_view(), name="transactions"),
     path("transactions/export.pdf", views.TransactionExportPDFView.as_view(), name="transactions-pdf"),
     path("transactions/export.csv", views.TransactionExportCSVView.as_view(), name="transactions-csv"),

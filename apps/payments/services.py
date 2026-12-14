@@ -14,6 +14,8 @@ from django.core.cache import cache
 from django.db import close_old_connections, transaction as db_transaction
 from django.utils import timezone
 
+from apps.subscriptions.models import CHARGE_CURRENCY, PricingSettings
+from apps.subscriptions.pricing import local_amount
 from apps.subscriptions.services import grant_subscription
 
 from . import geniuspay
@@ -183,26 +185,32 @@ def _create_checkout(*, user, plan, method, country_code, operator_code, phone, 
         # payment_method "card" suffit, GeniusPay choisit la passerelle carte activée (Stripe).
         gateway = settings.GENIUSPAY_CARD_GATEWAY
 
+    # Le montant est recalculé ici, au moment du paiement : prix en dollars × taux du tableau de bord.
+    pricing = PricingSettings.load()
+    amount = local_amount(plan.price_usd, pricing)
     tx = Transaction.objects.create(
         user=user, plan=plan, series=series, method=method, country=country, country_code=country_code,
-        operator=operator, phone=international, gateway=gateway or "card", amount=plan.price, currency=plan.currency,
+        operator=operator, phone=international, gateway=gateway or "card", amount=amount, currency=CHARGE_CURRENCY,
+        amount_usd=plan.price_usd, usd_rate=pricing.usd_rate,
         client_reference=client_reference[:64], ip_address=ip, user_agent=(user_agent or "")[:255],
     )
     log_event(
-        tx, TransactionEvent.CREATED, f"{plan.name} · {tx.get_method_display()}",
+        tx, TransactionEvent.CREATED, f"{plan.name} · {plan.price_usd} $ → {amount} F · {tx.get_method_display()}",
         country=country_code, operator=operator.code if operator else "", gateway=gateway,
-        series=series.slug if series else "",
+        series=series.slug if series else "", usd=str(plan.price_usd), rate=str(pricing.usd_rate),
     )
 
     body = {
-        "amount": plan.price,
-        "currency": settings.GENIUSPAY_CURRENCY,
-        "description": f"MelDrama — abonnement {plan.name}"[:500],
+        "amount": amount,
+        # Toujours en XOF, explicitement : GeniusPay accepte d'autres devises mais les convertit à son propre taux.
+        "currency": CHARGE_CURRENCY,
+        "description": f"MelDrama — abonnement {plan.name} ({plan.price_usd} $)"[:500],
         "external_reference": str(tx.public_id),
         "customer": {"name": (user.full_name or user.email)[:100], "email": user.email},
         "metadata": {
             "transaction_id": str(tx.public_id), "user_id": str(user.pk), "plan": plan.code,
             "method": method, "operator": operator.code if operator else "",
+            "price_usd": str(plan.price_usd), "usd_rate": str(pricing.usd_rate),
         },
     }
     if settings.GENIUSPAY_HOSTED_CHECKOUT:
@@ -298,11 +306,17 @@ def apply_provider_data(tx_id, data, source="api"):
     elif new_status == Transaction.STATUS_COMPLETED:
         received = _int_or_none(data.get("amount"))
         tx.amount_received = received
+        problem = _verification_problem(tx, data)
         if received is None or received < tx.amount:
             tx.status = Transaction.STATUS_FAILED
             tx.failure_reason = f"Montant reçu {received} inférieur au prix {tx.amount}"
             log_event(tx, TransactionEvent.AMOUNT_MISMATCH, tx.failure_reason, source=source)
             logger.error("Transaction %s : %s", tx.public_id, tx.failure_reason)
+        elif problem:
+            tx.status = Transaction.STATUS_FAILED
+            tx.failure_reason = problem[:255]
+            log_event(tx, TransactionEvent.VERIFICATION_FAILED, problem, source=source)
+            logger.error("Transaction %s refusée : %s", tx.public_id, problem)
         else:
             tx.subscription = grant_subscription(tx.user, tx.plan, amount_paid=tx.amount)
             tx.status = Transaction.STATUS_COMPLETED
@@ -325,6 +339,25 @@ def apply_provider_data(tx_id, data, source="api"):
     if tx.status != old_status:
         log_event(tx, TransactionEvent.STATUS_CHANGED, f"{old_status} → {tx.status}", source=source)
     return tx
+
+
+def _verification_problem(tx, data):
+    """Contrôles avant d'ouvrir l'accès, en plus du montant. Renvoie le motif de refus, ou "".
+
+    - devise : le paiement doit être en XOF (une autre devise voudrait dire un autre montant réel) ;
+    - référence : la réponse doit concerner CE paiement ;
+    - environnement : avec des clés live, un paiement de test (sandbox) n'ouvre jamais l'accès.
+    """
+    currency = str(data.get("currency") or "").upper()
+    if currency and currency != (tx.currency or CHARGE_CURRENCY).upper():
+        return f"Devise reçue {currency} au lieu de {tx.currency}"
+    reference = str(data.get("reference") or "")
+    if reference and tx.reference and reference != tx.reference:
+        return f"Référence {reference} différente de {tx.reference}"
+    environment = str(data.get("environment") or "").lower()
+    if geniuspay.key_environment() == "live" and environment and environment != "live":
+        return f"Paiement de test ({environment}) refusé en production"
+    return ""
 
 
 def _revoke_subscription(tx):

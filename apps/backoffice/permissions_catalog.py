@@ -12,6 +12,7 @@ PERMISSIONS = [
     ("series.manage", "Créer et modifier les séries et épisodes, envoyer les vidéos, publier", "Séries"),
     ("transactions.view", "Voir les ventes, transactions et revenus", "Ventes"),
     ("reports.export", "Exporter les rapports (PDF, CSV)", "Ventes"),
+    ("pricing.manage", "Modifier les prix des abonnements et le taux de change", "Ventes"),
     ("users.view", "Voir les utilisateurs inscrits", "Utilisateurs"),
     ("users.manage", "Activer ou désactiver des comptes utilisateurs", "Utilisateurs"),
     ("staff.manage", "Créer des membres de l'équipe et leur attribuer un rôle", "Équipe"),

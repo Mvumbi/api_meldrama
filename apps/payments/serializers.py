@@ -78,6 +78,7 @@ def transaction_payload(tx, subscription=None):
         "method": tx.method,
         "amount": tx.amount,
         "currency": tx.currency,
+        "amount_usd": float(tx.amount_usd) if tx.amount_usd is not None else None,
         "plan": tx.plan.code,
         "redirect_url": tx.checkout_url or None,
         "subscription": subscription,

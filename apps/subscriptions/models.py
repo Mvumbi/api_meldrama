@@ -1,10 +1,49 @@
+from decimal import Decimal
+
 from django.conf import settings
-from django.core.validators import MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
-# Montant minimum accepté par GeniusPay
+# Montant minimum accepté par GeniusPay (en francs CFA)
 MIN_PAYMENT_AMOUNT = 200
+# Devise réellement débitée par GeniusPay. XAF et XOF ont exactement la même valeur
+# (tous deux fixés à 655,957 F pour 1 €) : un même montant vaut pour l'Afrique centrale et de l'Ouest.
+CHARGE_CURRENCY = "XOF"
+
+
+class PricingSettings(models.Model):
+    """Réglage unique : taux de change du dollar vers le franc CFA, fixé par l'administration.
+
+    Les prix sont définis en dollars ; le montant débité en francs CFA est calculé avec ce taux
+    puis arrondi (prix ronds et stables, qui ne bougent que lorsque l'administration change le taux).
+    """
+
+    STEP_CHOICES = [(5, "5 F"), (10, "10 F"), (25, "25 F"), (50, "50 F"), (100, "100 F")]
+
+    usd_rate = models.DecimalField(
+        "taux : 1 $ = … F CFA", max_digits=8, decimal_places=2, default=Decimal("610"),
+        validators=[MinValueValidator(Decimal("100")), MaxValueValidator(Decimal("2000"))],
+        help_text="Même valeur pour XAF et XOF. Exemple : 610.",
+    )
+    rounding_step = models.PositiveSmallIntegerField("arrondi des prix en F CFA", choices=STEP_CHOICES, default=50)
+    updated_at = models.DateTimeField("mis à jour le", auto_now=True)
+
+    class Meta:
+        verbose_name = "taux de change"
+        verbose_name_plural = "taux de change"
+
+    def __str__(self):
+        return f"1 $ = {self.usd_rate} F CFA"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1  # une seule ligne
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
 
 
 class Plan(models.Model):
@@ -14,8 +53,16 @@ class Plan(models.Model):
 
     code = models.CharField("code", max_length=20, choices=CODE_CHOICES, unique=True)
     name = models.CharField("nom affiché", max_length=60)
-    price = models.PositiveIntegerField("prix", validators=[MinValueValidator(MIN_PAYMENT_AMOUNT)])
-    currency = models.CharField("devise", max_length=3, default="XAF")
+    price_usd = models.DecimalField(
+        "prix en dollars", max_digits=7, decimal_places=2, default=Decimal("0.99"),
+        validators=[MinValueValidator(Decimal("0.10"))],
+        help_text="Prix affiché aux clients. Le montant en F CFA est calculé avec le taux de change.",
+    )
+    # Montant débité, calculé automatiquement depuis le prix en dollars et le taux (voir pricing.py).
+    price = models.PositiveIntegerField(
+        "montant débité (F CFA)", validators=[MinValueValidator(MIN_PAYMENT_AMOUNT)], editable=False,
+    )
+    currency = models.CharField("devise débitée", max_length=3, default=CHARGE_CURRENCY, editable=False)
     duration_days = models.PositiveSmallIntegerField("durée (jours)", validators=[MinValueValidator(1)])
     is_active = models.BooleanField("proposé à la vente", default=True)
     order = models.PositiveSmallIntegerField("ordre d'affichage", default=0)
@@ -26,7 +73,14 @@ class Plan(models.Model):
         ordering = ["order", "duration_days"]
 
     def __str__(self):
-        return f"{self.name} — {self.price} {self.currency}"
+        return f"{self.name} — {self.price_usd} $ ({self.price} F CFA)"
+
+    def save(self, *args, **kwargs):
+        from .pricing import local_amount
+
+        self.price = local_amount(self.price_usd)
+        self.currency = CHARGE_CURRENCY
+        super().save(*args, **kwargs)
 
 
 class SubscriptionQuerySet(models.QuerySet):

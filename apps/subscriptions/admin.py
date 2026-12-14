@@ -3,14 +3,35 @@ from datetime import timedelta
 from django.contrib import admin
 from django.utils import timezone
 
-from .models import Plan, Subscription
+from .models import Plan, PricingSettings, Subscription
+from .pricing import recompute_plan_prices
 from .services import current_end_at
 
 
 @admin.register(Plan)
 class PlanAdmin(admin.ModelAdmin):
-    list_display = ["name", "code", "price", "currency", "duration_days", "is_active", "order"]
-    list_editable = ["price", "is_active", "order"]
+    list_display = ["name", "code", "price_usd", "montant_debite", "duration_days", "is_active", "order"]
+    list_editable = ["price_usd", "is_active", "order"]
+    readonly_fields = ["montant_debite"]
+
+    @admin.display(description="montant débité")
+    def montant_debite(self, obj):
+        return f"{obj.price:,} F CFA (XAF/XOF)".replace(",", " ") if obj.pk else "—"
+
+
+@admin.register(PricingSettings)
+class PricingSettingsAdmin(admin.ModelAdmin):
+    list_display = ["__str__", "rounding_step", "updated_at"]
+
+    def has_add_permission(self, request):
+        return not PricingSettings.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        recompute_plan_prices()
 
 
 @admin.register(Subscription)

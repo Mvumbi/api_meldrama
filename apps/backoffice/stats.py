@@ -372,6 +372,8 @@ def transaction_row(t: Transaction) -> dict:
         "phone": mask_phone(t.phone),
         "amount": t.amount,
         "currency": t.currency,
+        "amount_usd": float(t.amount_usd) if t.amount_usd is not None else None,
+        "usd_rate": float(t.usd_rate) if t.usd_rate is not None else None,
         "fees": t.fees,
         "net_amount": t.net_amount,
         "status": t.status,

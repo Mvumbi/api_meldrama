@@ -190,7 +190,8 @@ GENIUSPAY_BASE_URL = env("GENIUSPAY_BASE_URL", default="https://geniuspay.ci/api
 GENIUSPAY_API_KEY = env("GENIUSPAY_API_KEY", default="")
 GENIUSPAY_API_SECRET = env("GENIUSPAY_API_SECRET", default="")
 GENIUSPAY_WEBHOOK_SECRET = env("GENIUSPAY_WEBHOOK_SECRET", default="")
-# Le XAF et le XOF ont la même valeur ; GeniusPay enregistre tout en XOF.
+# Devise : les prix sont en dollars, le débit toujours en XOF (= XAF), calculé avec le taux du
+# tableau de bord (apps/subscriptions/pricing.py). Ce réglage n'est plus utilisé, gardé pour compatibilité.
 GENIUSPAY_CURRENCY = env("GENIUSPAY_CURRENCY", default="XOF")
 GENIUSPAY_TIMEOUT = env.int("GENIUSPAY_TIMEOUT", default=20)
 GENIUSPAY_WEBHOOK_TOLERANCE = env.int("GENIUSPAY_WEBHOOK_TOLERANCE", default=300)  # secondes
