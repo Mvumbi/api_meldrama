@@ -29,12 +29,16 @@ class OperatorSerializer(serializers.ModelSerializer):
 class CountrySerializer(serializers.ModelSerializer):
     flag = serializers.CharField(read_only=True)
     mobile_money = serializers.SerializerMethodField()
-    card = serializers.BooleanField(source="card_enabled")
+    # Monerails n'accepte pas encore les cartes : seul le Mobile Money est proposé.
+    card = serializers.SerializerMethodField()
     operators = serializers.SerializerMethodField()
 
     class Meta:
         model = Country
         fields = ["code", "name", "flag", "dial_code", "currency", "phone_digits", "mobile_money", "card", "operators"]
+
+    def get_card(self, obj):
+        return False
 
     def get_mobile_money(self, obj):
         return obj.mobile_money_enabled and any(op.is_active for op in obj.operators.all())
@@ -48,7 +52,8 @@ class CountrySerializer(serializers.ModelSerializer):
 
 class CheckoutSerializer(serializers.Serializer):
     plan = serializers.SlugRelatedField(slug_field="code", queryset=Plan.objects.filter(is_active=True))
-    method = serializers.ChoiceField(choices=[c for c, _ in Transaction.METHOD_CHOICES])
+    # Ancien champ envoyé par les applications : seul le Mobile Money existe désormais.
+    method = serializers.ChoiceField(choices=[c for c, _ in Transaction.METHOD_CHOICES], required=False)
     country = serializers.RegexField(r"^[A-Za-z]{2}$", required=False, allow_blank=True)
     operator = serializers.SlugField(max_length=30, required=False, allow_blank=True)
     phone = serializers.CharField(max_length=24, required=False, allow_blank=True)
@@ -61,13 +66,9 @@ class CheckoutSerializer(serializers.Serializer):
         return Series.objects.filter(slug=value, is_published=True).first()
 
     def validate(self, attrs):
-        if attrs["method"] == Transaction.METHOD_MOBILE_MONEY:
-            if not attrs.get("country"):
-                raise serializers.ValidationError({"country": "Choisis ton pays."})
-            if not attrs.get("phone"):
-                raise serializers.ValidationError({"phone": "Indique ton numéro Mobile Money."})
-            if not attrs.get("operator"):
-                raise serializers.ValidationError({"operator": "Choisis ton opérateur."})
+        # L'opérateur et le numéro se choisissent sur la page sécurisée Monerails : seul le pays est requis.
+        if not attrs.get("country"):
+            raise serializers.ValidationError({"country": "Choisis ton pays."})
         return attrs
 
 
@@ -82,5 +83,5 @@ def transaction_payload(tx, subscription=None):
         "plan": tx.plan.code,
         "redirect_url": tx.checkout_url or None,
         "subscription": subscription,
-        "sandbox": tx.environment == "sandbox" if tx.environment else not settings.GENIUSPAY_API_KEY.startswith("pk_live"),
+        "sandbox": tx.environment == "test" if tx.environment else not str(settings.MONERAILS_API_KEY).startswith("mr_live_"),
     }

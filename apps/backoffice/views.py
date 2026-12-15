@@ -29,7 +29,7 @@ from apps.catalog.models import Series, WatchProgress
 from apps.payments.models import Transaction
 from apps.subscriptions.models import Subscription
 
-from . import stats
+from . import notifications, stats
 from .access import AdminThrottle, HasAdminPermission, log_action, staff_member, user_permissions
 from .models import AdminActionLog, Role, StaffMember, Visit
 from .permissions_catalog import ALL_CODES, catalog_as_list, clean_codes
@@ -140,7 +140,44 @@ class OverviewView(AdminAPIView):
             data["charts"]["revenue"] = []
             data["revenue_by_series"] = []
             data["recent_transactions"] = []
+        data["todo"] = _todo(perms)
         return Response(data)
+
+
+def _todo(perms) -> list[dict]:
+    """Points qui demandent une action de l'équipe, selon ses permissions (liste vide = tout va bien)."""
+    from datetime import timedelta
+
+    from apps.catalog.models import Episode
+
+    items = []
+    if "series.view" in perms:
+        errors = Episode.objects.filter(status=Episode.STATUS_ERROR).count()
+        if errors:
+            items.append({"key": "video_error", "level": "danger", "count": errors,
+                          "label": "vidéo(s) en échec d'encodage à renvoyer", "link": "/admin/series"})
+        ready_hidden = Episode.objects.filter(status=Episode.STATUS_READY, is_published=False).count()
+        if ready_hidden:
+            items.append({"key": "ready_hidden", "level": "warning", "count": ready_hidden,
+                          "label": "épisode(s) prêt(s) mais non publié(s)", "link": "/admin/series"})
+        drafts = Series.objects.filter(is_published=False).count()
+        if drafts:
+            items.append({"key": "series_draft", "level": "info", "count": drafts,
+                          "label": "série(s) en brouillon, invisible(s) du public", "link": "/admin/series"})
+    if "transactions.view" in perms:
+        since = timezone.now() - timedelta(days=1)
+        failed = Transaction.objects.filter(status=Transaction.STATUS_FAILED, updated_at__gte=since).count()
+        if failed:
+            items.append({"key": "payments_failed", "level": "warning", "count": failed,
+                          "label": "paiement(s) échoué(s) ces dernières 24 h", "link": "/admin/transactions"})
+        pending = Transaction.objects.filter(
+            status__in=[Transaction.STATUS_PENDING, Transaction.STATUS_PROCESSING],
+            created_at__lt=timezone.now() - timedelta(minutes=30), created_at__gte=timezone.now() - timedelta(days=2),
+        ).count()
+        if pending:
+            items.append({"key": "payments_pending", "level": "info", "count": pending,
+                          "label": "paiement(s) en attente depuis plus de 30 min", "link": "/admin/transactions"})
+    return items
 
 
 class AudienceView(AdminAPIView):
@@ -262,7 +299,7 @@ class TransactionExportCSVView(AdminAPIView):
         response.write("﻿")  # Excel ouvre correctement les accents
         writer = csv.writer(response, delimiter=";")
         writer.writerow(["Date", "Payée le", "Client", "Email", "Offre", "Série", "Moyen", "Opérateur", "Pays",
-                         "Montant", "Devise", "Frais", "Net", "Statut", "Référence GeniusPay", "Identifiant"])
+                         "Montant", "Devise", "Frais", "Net", "Statut", "Référence Monerails", "Identifiant"])
         for t in qs:
             writer.writerow([
                 timezone.localtime(t.created_at).strftime("%d/%m/%Y %H:%M"),
@@ -313,6 +350,18 @@ class UserListView(AdminAPIView):
             qs = qs.filter(is_active=False)
         elif flt == "staff":
             qs = qs.filter(Q(staff_profile__isnull=False) | Q(is_superuser=True))
+        elif flt == "buyers":
+            qs = qs.filter(purchases__gt=0)
+        elif flt == "never_bought":
+            qs = qs.filter(purchases=0)
+        country = (request.query_params.get("country") or "").upper()
+        if len(country) == 2 and country.isalpha():
+            qs = qs.filter(last_country=country)
+        if request.query_params.get("joined_days") or request.query_params.get("joined_start"):
+            joined = stats.parse_period({"days": request.query_params.get("joined_days"),
+                                         "start": request.query_params.get("joined_start"),
+                                         "end": request.query_params.get("joined_end")})
+            qs = qs.filter(date_joined__gte=joined.start_dt, date_joined__lt=joined.end_dt)
         ordering = {"recent": "-date_joined", "oldest": "date_joined", "login": "-last_login",
                     "purchases": "-purchases"}.get(request.query_params.get("ordering"), "-date_joined")
         return self.paginate(request, qs.order_by(ordering, "-pk"), _user_row)
@@ -584,11 +633,39 @@ class AuditLogView(AdminAPIView):
 
     def get(self, request):
         qs = AdminActionLog.objects.select_related("actor")
-        action = request.query_params.get("action")
+        params = request.query_params
+        action = params.get("action")
         if action:
             qs = qs.filter(action__startswith=action[:40])
+        search = (params.get("search") or "").strip()[:100]
+        if search:
+            cond = Q(actor__email__icontains=search) | Q(target_repr__icontains=search)
+            if _looks_like_ip(search):
+                cond |= Q(ip_address__startswith=search)
+            qs = qs.filter(cond)
+        if params.get("days") or params.get("start"):
+            period = stats.parse_period(params)
+            qs = qs.filter(created_at__gte=period.start_dt, created_at__lt=period.end_dt)
         return self.paginate(request, qs, lambda a: {
             "id": a.pk, "created_at": _iso(a.created_at), "action": a.action,
             "actor": a.actor.email if a.actor else "—", "target_type": a.target_type,
             "target": a.target_repr, "details": a.details, "ip": a.ip_address,
         })
+
+
+def _looks_like_ip(value: str) -> bool:
+    return all(c.isdigit() or c in ".:abcdefABCDEF" for c in value) and any(c in ".:" for c in value)
+
+
+# ======================================================================== Notifications
+class NotificationsView(AdminAPIView):
+    """GET : notifications du membre (selon ses permissions). POST : tout marquer comme lu."""
+
+    required_permission = None
+
+    def get(self, request):
+        return Response(notifications.payload(request.user, user_permissions(request.user)))
+
+    def post(self, request):
+        notifications.mark_seen(request.user)
+        return Response(notifications.payload(request.user, user_permissions(request.user)))

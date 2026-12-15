@@ -5,10 +5,12 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
-# Montant minimum accepté par GeniusPay (en francs CFA)
+# Montant minimum d'un abonnement (en francs CFA, et en francs congolais pour la RD Congo)
 MIN_PAYMENT_AMOUNT = 200
-# Devise réellement débitée par GeniusPay. XAF et XOF ont exactement la même valeur
-# (tous deux fixés à 655,957 F pour 1 €) : un même montant vaut pour l'Afrique centrale et de l'Ouest.
+MIN_PAYMENT_CDF = 500
+# Devise de référence des montants en francs CFA. XAF et XOF ont exactement la même valeur
+# (655,957 F pour 1 €) : le même montant est débité en XAF (Afrique centrale) ou en XOF (Afrique de l'Ouest),
+# selon le pays du client. La RD Congo est débitée en CDF.
 CHARGE_CURRENCY = "XOF"
 
 
@@ -27,6 +29,14 @@ class PricingSettings(models.Model):
         help_text="Même valeur pour XAF et XOF. Exemple : 610.",
     )
     rounding_step = models.PositiveSmallIntegerField("arrondi des prix en F CFA", choices=STEP_CHOICES, default=50)
+    # RD Congo : débit en francs congolais (Monerails n'accepte pas encore l'USD en RDC).
+    CDF_STEP_CHOICES = [(10, "10 FC"), (50, "50 FC"), (100, "100 FC"), (500, "500 FC")]
+    cdf_rate = models.DecimalField(
+        "taux : 1 $ = … FC (RD Congo)", max_digits=10, decimal_places=2, default=Decimal("2300"),
+        validators=[MinValueValidator(Decimal("500")), MaxValueValidator(Decimal("20000"))],
+        help_text="Francs congolais pour 1 dollar. Exemple : 2300.",
+    )
+    cdf_rounding_step = models.PositiveSmallIntegerField("arrondi des prix en FC", choices=CDF_STEP_CHOICES, default=100)
     updated_at = models.DateTimeField("mis à jour le", auto_now=True)
 
     class Meta:
@@ -34,7 +44,7 @@ class PricingSettings(models.Model):
         verbose_name_plural = "taux de change"
 
     def __str__(self):
-        return f"1 $ = {self.usd_rate} F CFA"
+        return f"1 $ = {self.usd_rate} F CFA · {self.cdf_rate} FC"
 
     def save(self, *args, **kwargs):
         self.pk = 1  # une seule ligne

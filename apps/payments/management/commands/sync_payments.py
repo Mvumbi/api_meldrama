@@ -1,4 +1,4 @@
-"""Revérifie les paiements en attente auprès de GeniusPay et clôt ceux qui ont expiré.
+"""Revérifie les paiements en attente auprès de Monerails et clôt ceux qui ont expiré.
 
 À lancer régulièrement (cron toutes les 5 minutes) : c'est le filet de sécurité si un webhook se perd.
 
@@ -15,7 +15,7 @@ from apps.payments.services import expire_stale, refresh_from_provider
 
 
 class Command(BaseCommand):
-    help = "Revérifie les transactions en attente auprès de GeniusPay et expire celles de plus de 24 h."
+    help = "Revérifie les transactions en attente auprès de Monerails et expire celles dont la page a expiré."
 
     def add_arguments(self, parser):
         parser.add_argument("--limit", type=int, default=200, help="Nombre maximum de transactions revérifiées.")

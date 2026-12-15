@@ -1,8 +1,12 @@
+"""Paiements Monerails : page de paiement, contrôles avant activation, webhooks signés, anti-abus."""
+
 import hashlib
 import hmac
 import json
 import time
+import urllib.error
 from datetime import timedelta
+from io import BytesIO
 from unittest import mock
 
 from django.core.cache import cache
@@ -14,41 +18,25 @@ from rest_framework.test import APITestCase
 from apps.accounts.models import User
 from apps.subscriptions.services import has_active_subscription
 
+from . import monerails
 from .models import ProviderCall, Transaction, TransactionEvent, WebhookEvent
-from .services import normalize_phone
-from .models import Country
 
+SECRET = "whsec_test_secret"
 KEYS = dict(
-    GENIUSPAY_API_KEY="pk_sandbox_x",
-    GENIUSPAY_API_SECRET="sk_sandbox_x",
-    GENIUSPAY_WEBHOOK_SECRET="whsec_test",
+    MONERAILS_API_KEY="mr_test_abc123",
+    MONERAILS_WEBHOOK_SECRET=SECRET,
     PAYMENT_ASYNC_PROCESSING=False,
-    GENIUSPAY_HOSTED_CHECKOUT=False,
+    PAYMENT_SUCCESS_URL="https://meldrama.com/paiement/retour",
+    PAYMENT_ERROR_URL="https://meldrama.com/paiement/retour?annule=1",
 )
-
-CREATED = {
-    "reference": "SANDBOX-TEST123",
-    "status": "pending",
-    "checkout_url": "https://geniuspay.ci/checkout/SANDBOX-TEST123",
-    "payment_url": "https://pay.example/stripe",
-    "gateway": "stripe",
-    "environment": "sandbox",
-    "fees": 175,
-    "net_amount": 1325,
-}
-
-
-def signed(payload):
-    body = json.dumps(payload).encode()
-    ts = str(int(time.time()))
-    sig = hmac.new(b"whsec_test", ts.encode() + b"." + body, hashlib.sha256).hexdigest()
-    return body, {"HTTP_X_WEBHOOK_TIMESTAMP": ts, "HTTP_X_WEBHOOK_SIGNATURE": sig, "HTTP_X_WEBHOOK_ENVIRONMENT": "sandbox"}
+SESSION_ID = "0b6c3e6e-8f2b-4f43-9d8e-2a3c1b7f0001"
+COLLECTION_ID = "5d2f0a4b-1c6e-4a7f-8b9d-3e2f1a0c0002"
 
 
 class FakeResponse:
     def __init__(self, data, status=200):
         self.status = status
-        self._data = json.dumps({"success": True, "data": data}).encode()
+        self._data = json.dumps(data).encode()
 
     def read(self, *_):
         return self._data
@@ -60,228 +48,330 @@ class FakeResponse:
         return False
 
 
+def http_error(status, code, message="Erreur"):
+    body = json.dumps({"error": {"type": "invalid_request_error", "code": code, "message": message}}).encode()
+    return urllib.error.HTTPError("https://api.monerails.com", status, message, {}, BytesIO(body))
+
+
+def session(tx=None, status="open", amount=None, currency=None, livemode=False, paid=None, **extra):
+    data = {
+        "id": SESSION_ID, "object": "checkout.session", "livemode": livemode, "status": status,
+        "url": f"https://pay.monerails.com/c/{SESSION_ID}", "amount_type": "fixed",
+        "amount": amount if amount is not None else (monerails.to_minor(tx.amount, tx.currency) if tx else 500),
+        "currency": currency or (tx.currency if tx else "XAF"),
+        "client_reference": str(tx.public_id) if tx else "", "payment": None,
+    }
+    if status == "complete":
+        data["payment"] = {
+            "collection": COLLECTION_ID, "reference": "MR-REF-1",
+            "amount": paid if paid is not None else data["amount"], "fee": 13 if data["currency"] != "CDF" else 2500,
+        }
+    data.update(extra)
+    return data
+
+
+def collection(tx, status="succeeded", amount=None, currency=None):
+    return {
+        "id": COLLECTION_ID, "object": "collection", "status": status,
+        "amount": amount if amount is not None else monerails.to_minor(tx.amount, tx.currency),
+        "currency": currency or tx.currency, "fee": 13, "net": 487,
+    }
+
+
+def router(**responses):
+    """urlopen simulé : renvoie la réponse selon l'adresse appelée et garde les requêtes envoyées."""
+    sent = []
+
+    def fake(req, timeout=None):
+        sent.append(req)
+        url = req.full_url
+        for key, value in responses.items():
+            method, _, path = key.partition(" ") if key.startswith("POST ") else ("GET", "", key)
+            if req.get_method() == method and path in url:
+                if isinstance(value, Exception):
+                    raise value
+                return FakeResponse(value, 201 if method == "POST" else 200)
+        raise AssertionError(f"Appel inattendu : {req.get_method()} {url}")
+
+    return fake, sent
+
+
+def signature_header(body, ts=None, secret=SECRET):
+    ts = str(int(ts if ts is not None else time.time()))
+    sig = hmac.new(secret.encode(), ts.encode() + b"." + body, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={sig}"
+
+
 @override_settings(**KEYS)
-class PaymentTests(APITestCase):
+class PaymentTestCase(APITestCase):
     def setUp(self):
         cache.clear()
-        self.user = User.objects.create_user("payeur@example.com", "Drama-Secret-2026")
+        self.user = User.objects.create_user("fan@example.com", "Drama-Secret-2026")
         self.client.force_authenticate(self.user)
 
-    def checkout(self, **extra):
-        body = {"plan": "monthly", "method": "card", **extra}
-        with mock.patch("apps.payments.geniuspay.urllib.request.urlopen", return_value=FakeResponse(CREATED)) as op:
-            res = self.client.post(reverse("payment-checkout"), body, format="json")
-        return res, op
+    def checkout(self, country="CG", plan="weekly", created=None, **extra):
+        fake, sent = router(**{"POST /checkout/sessions": created if created is not None else "auto"})
 
-    def sent_body(self, op):
-        return json.loads(op.call_args.args[0].data.decode())
+        def wrapped(req, timeout=None):
+            if created is None and req.get_method() == "POST":
+                body = json.loads(req.data.decode())
+                tx = Transaction.objects.get(public_id=body["client_reference"])
+                sent.append(req)
+                return FakeResponse(session(tx), 201)
+            return fake(req, timeout)
 
-    # ---------------------------------------------------------- Création
+        with mock.patch("apps.payments.monerails.urllib.request.urlopen", side_effect=wrapped):
+            res = self.client.post(reverse("payment-checkout"), {"plan": plan, "country": country, **extra}, format="json")
+        return res, sent
 
-    def test_card_sends_card_method_without_gateway(self):
-        res, op = self.checkout(country="CG")
-        self.assertEqual(res.status_code, 201, res.data)
-        body = self.sent_body(op)
-        self.assertNotIn("gateway", body)  # GeniusPay refuse gateway=stripe (validation.in)
-        self.assertEqual(body["payment_method"], "card")
-        self.assertEqual(body["amount"], 1500)  # prix de l'offre en base
-        self.assertEqual(body["country"], "CG")
-        tx = Transaction.objects.get()
-        self.assertEqual(body["external_reference"], str(tx.public_id))
-        self.assertEqual(op.call_args.args[0].get_header("Idempotency-key"), str(tx.public_id))
-        self.assertEqual(res.data["redirect_url"], "https://geniuspay.ci/checkout/SANDBOX-TEST123")
-        self.assertEqual(tx.fees, 175)
-
-    @override_settings(GENIUSPAY_HOSTED_CHECKOUT=True)
-    def test_hosted_checkout_page_always(self):
-        res, op = self.checkout(method="mobile_money", country="CG", operator="mtn", phone="061234567")
-        self.assertEqual(res.status_code, 201, res.data)
-        body = self.sent_body(op)
-        self.assertNotIn("gateway", body)
-        self.assertNotIn("payment_method", body)  # le client termine sur la page GeniusPay
-        self.assertEqual(body["customer"]["phone"], "+242061234567")
-        self.assertEqual(body["country"], "CG")
-        self.assertEqual(res.data["redirect_url"], "https://geniuspay.ci/checkout/SANDBOX-TEST123")
-
-    def test_mobile_money_congo_mtn(self):
-        res, op = self.checkout(method="mobile_money", country="CG", operator="mtn", phone="06 123 45 67")
-        self.assertEqual(res.status_code, 201, res.data)
-        body = self.sent_body(op)
-        self.assertEqual(body["gateway"], "pawapay")
-        self.assertEqual(body["payment_method"], "pawapay")
-        self.assertEqual(body["customer"]["phone"], "+242061234567")
-        self.assertEqual(Transaction.objects.get().operator.code, "mtn")
-
-    def test_rdc_number_drops_national_zero(self):
-        rdc = Country.objects.get(code="CD")
-        self.assertEqual(normalize_phone(rdc, "0812345678")[0], "+243812345678")
-        self.assertEqual(normalize_phone(rdc, "+243 81 234 5678")[0], "+243812345678")
-
-    def test_wrong_operator_for_number_refused(self):
-        res, _ = self.checkout(method="mobile_money", country="CG", operator="airtel", phone="061234567")
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("MTN", res.data["detail"])
-
-    def test_prefix_strict_for_chosen_operator(self):
-        # Numéro du Congo-Brazzaville saisi pour Orange RDC : refusé
-        res, op = self.checkout(method="mobile_money", country="CD", operator="orange", phone="055940157")
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("84", res.data["detail"])
-        self.assertFalse(op.called)
-        # Numéro Airtel RDC saisi pour Orange : refusé avec le bon nom
-        res, _ = self.checkout(method="mobile_money", country="CD", operator="orange", phone="0991234567")
-        self.assertIn("Airtel", res.data["detail"])
-        # Bon numéro Orange RDC (0 national retiré) : accepté
-        res, op = self.checkout(method="mobile_money", country="CD", operator="orange", phone="0841234567")
-        self.assertEqual(res.status_code, 201, res.data)
-        self.assertEqual(self.sent_body(op)["customer"]["phone"], "+243841234567")
-
-    def test_payment_unlocks_now_even_with_future_period(self):
-        from apps.subscriptions.models import Plan, Subscription
-        start = timezone.now() + timedelta(hours=3)
-        Subscription.objects.create(
-            user=self.user, plan=Plan.objects.get(code="weekly"), start_at=start,
-            end_at=start + timedelta(days=7), source="admin",
-        )
-        self.checkout()
-        tx = Transaction.objects.get()
-        with mock.patch("apps.payments.geniuspay.get_payment", return_value={"status": "completed", "amount": 3000}):
+    def status(self, tx, **responses):
+        fake, sent = router(**responses)
+        Transaction.objects.filter(pk=tx.pk).update(last_checked_at=None)
+        with mock.patch("apps.payments.monerails.urllib.request.urlopen", side_effect=fake):
             res = self.client.get(reverse("payment-status", args=[tx.public_id]))
-        self.assertEqual(res.data["status"], "completed")
-        self.assertTrue(has_active_subscription(self.user))
+        return res, sent
 
-    def test_mobile_money_needs_country(self):
-        res, _ = self.checkout(method="mobile_money", operator="mtn", phone="061234567")
-        self.assertEqual(res.status_code, 400)
 
-    def test_unknown_country_card_only(self):
-        res, _ = self.checkout(method="mobile_money", country="FR", operator="mtn", phone="+33612345678")
+class CountriesTests(PaymentTestCase):
+    def test_only_countries_monerails_can_charge(self):
+        res = self.client.get(reverse("payment-countries"))
+        codes = {c["code"] for c in res.json()["countries"]}
+        self.assertTrue({"CG", "CD", "CM", "CI", "SN"} <= codes)
+        self.assertFalse(codes & {"GH", "NG", "KE", "GN"})  # devises non facturées pour l'instant
+        self.assertTrue(all(c["card"] is False for c in res.json()["countries"]))
+
+
+class CheckoutTests(PaymentTestCase):
+    def test_session_in_country_currency(self):
+        cases = {"CG": ("XAF", 500, 500), "CI": ("XOF", 500, 500), "CD": ("CDF", 1900, 190000)}
+        for country, (currency, amount, minor) in cases.items():
+            cache.clear()
+            res, sent = self.checkout(country=country, client_reference=f"ref-{country}-123456")
+            self.assertEqual(res.status_code, 201, res.content)
+            body = json.loads(sent[-1].data.decode())
+            self.assertEqual((body["currency"], body["amount"], body["countries"]), (currency, minor, [country]))
+            tx = Transaction.objects.get(public_id=res.json()["id"])
+            self.assertEqual((tx.currency, tx.amount, tx.gateway, tx.reference), (currency, amount, "monerails", SESSION_ID))
+            self.assertTrue(res.json()["redirect_url"].startswith("https://pay.monerails.com/"))
+
+    def test_request_is_signed_idempotent_and_never_leaks_key(self):
+        res, sent = self.checkout()
+        req = sent[-1]
+        tx = Transaction.objects.get()
+        self.assertEqual(req.get_header("Authorization"), "Bearer mr_test_abc123")
+        self.assertEqual(req.get_header("Idempotency-key"), str(tx.public_id))
+        body = json.loads(req.data.decode())
+        self.assertEqual(body["client_reference"], str(tx.public_id))
+        self.assertEqual(body["success_url"], KEYS["PAYMENT_SUCCESS_URL"])
+        self.assertNotIn("mr_test_abc123", json.dumps(list(ProviderCall.objects.values("request_body", "response_body"))))
+
+    def test_country_required_and_must_be_open(self):
+        self.assertEqual(self.client.post(reverse("payment-checkout"), {"plan": "weekly"}, format="json").status_code, 400)
+        res, _ = self.checkout(country="GH")
         self.assertEqual(res.status_code, 400)
-        res, _ = self.checkout(country="FR")
-        self.assertEqual(res.status_code, 201)
+        self.assertFalse(Transaction.objects.exists())
 
     def test_double_tap_returns_same_transaction(self):
-        self.checkout(client_reference="tap-123456789")
-        self.checkout(client_reference="tap-123456789")
+        first, _ = self.checkout(client_reference="tap-123456789")
+        second, sent = self.checkout(client_reference="tap-123456789")
+        self.assertEqual(first.json()["id"], second.json()["id"])
+        self.assertEqual(sent, [])
         self.assertEqual(Transaction.objects.count(), 1)
 
-    def test_too_many_pending_blocked(self):
-        for _ in range(3):
-            self.checkout()
-        res, _ = self.checkout()
-        self.assertEqual(res.status_code, 429)
-
-    @override_settings(GENIUSPAY_API_KEY="", GENIUSPAY_API_SECRET="")
+    @override_settings(MONERAILS_API_KEY="")
     def test_not_configured(self):
-        res = self.client.post(reverse("payment-checkout"), {"plan": "weekly", "method": "card"}, format="json")
+        res, _ = self.checkout()
         self.assertEqual(res.status_code, 503)
 
-    def test_everything_is_traced_without_secrets(self):
-        self.checkout(method="mobile_money", country="CG", operator="mtn", phone="061234567")
-        call = ProviderCall.objects.get()
-        self.assertTrue(call.success)
-        dumped = json.dumps(call.request_body)
-        self.assertNotIn("sk_sandbox", dumped)
-        self.assertNotIn("061234567", dumped)
-        types = set(TransactionEvent.objects.values_list("type", flat=True))
-        self.assertTrue({"created", "sent"} <= types)
-
-    def test_countries_endpoint_public(self):
-        self.client.force_authenticate(None)
-        res = self.client.get(reverse("payment-countries"))
-        self.assertEqual(res.status_code, 200)
-        cg = next(c for c in res.data["countries"] if c["code"] == "CG")
-        self.assertTrue(cg["mobile_money"])
-        self.assertEqual({o["code"] for o in cg["operators"]}, {"mtn", "airtel"})
-
-    # ---------------------------------------------------------- Confirmation
-
-    def _webhook(self, tx, event="payment.success", event_id="evt-1"):
-        payload = {
-            "id": event_id,
-            "event": event,
-            "timestamp": "2026-11-24T10:00:00Z",
-            "data": {
-                "transaction": {"reference": tx.reference, "status": "completed", "metadata": {"transaction_id": str(tx.public_id)}},
-                "environment": "sandbox",
-            },
-        }
-        return signed(payload)
-
-    def test_webhook_confirms_via_api_once(self):
-        self.checkout()
+    def test_provider_error_marks_transaction_failed(self):
+        fake, _ = router(**{"POST /checkout/sessions": http_error(400, "country_unsupported", "Pays non ouvert")})
+        with mock.patch("apps.payments.monerails.urllib.request.urlopen", side_effect=fake):
+            res = self.client.post(reverse("payment-checkout"), {"plan": "weekly", "country": "CG"}, format="json")
+        self.assertEqual(res.status_code, 502)
         tx = Transaction.objects.get()
-        body, headers = self._webhook(tx)
-        confirmed = {"reference": tx.reference, "status": "completed", "amount": 1500, "fees": 175, "net_amount": 1325}
-        url = reverse("payment-webhook")
-        with mock.patch("apps.payments.geniuspay.urllib.request.urlopen", return_value=FakeResponse(confirmed)):
-            self.assertEqual(self.client.generic("POST", url, body, content_type="application/json", **headers).status_code, 200)
-            self.client.generic("POST", url, body, content_type="application/json", **headers)
-        tx.refresh_from_db()
-        self.assertEqual(tx.status, "completed")
+        self.assertEqual(tx.status, Transaction.STATUS_FAILED)
+        self.assertIn("Pays non ouvert", tx.failure_reason)
+        self.assertEqual(ProviderCall.objects.get().status_code, 400)
+
+    @override_settings(MONERAILS_API_KEY="mr_live_ab…")
+    def test_badly_copied_key_reported_clearly(self):
+        with mock.patch("apps.payments.monerails.urllib.request.urlopen") as op:
+            res = self.client.post(reverse("payment-checkout"), {"plan": "weekly", "country": "CG"}, format="json")
+        op.assert_not_called()
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("MONERAILS_API_KEY contient un caractère invalide", Transaction.objects.get().failure_reason)
+
+    @override_settings(PAYMENT_MAX_OPEN_PER_USER=2)
+    def test_too_many_open_payments(self):
+        self.checkout(client_reference="a-12345678")
+        cache.delete(f"payments:checkout-lock:{self.user.pk}")
+        self.checkout(client_reference="b-12345678")
+        res, _ = self.checkout(client_reference="c-12345678")
+        self.assertEqual(res.status_code, 429)
+
+
+class ConfirmationTests(PaymentTestCase):
+    def setUp(self):
+        super().setUp()
+        self.checkout()
+        self.tx = Transaction.objects.get()
+
+    def test_open_session_stays_pending(self):
+        res, _ = self.status(self.tx, **{"/checkout/sessions/": session(self.tx)})
+        self.assertEqual(res.json()["status"], "pending")
+        self.assertFalse(has_active_subscription(self.user))
+
+    def test_completed_and_collected_unlocks_once(self):
+        responses = {"/checkout/sessions/": session(self.tx, "complete"), "/collections/": collection(self.tx)}
+        res, _ = self.status(self.tx, **responses)
+        self.assertEqual(res.json()["status"], "completed")
         self.assertTrue(has_active_subscription(self.user))
+        self.tx.refresh_from_db()
+        self.assertEqual((self.tx.fees, self.tx.amount_received, self.tx.net_amount), (13, 500, 487))
+        end = self.user.subscriptions.get().end_at
+        res, sent = self.status(self.tx, **responses)  # déjà réglée : aucun nouvel appel, aucune période en plus
+        self.assertEqual(sent, [])
         self.assertEqual(self.user.subscriptions.count(), 1)
-        self.assertEqual(WebhookEvent.objects.get().status, "processed")
+        self.assertEqual(self.user.subscriptions.get().end_at, end)
 
-    def test_webhook_bad_signature_traced_and_rejected(self):
-        self.checkout()
-        body, headers = self._webhook(Transaction.objects.get())
-        headers["HTTP_X_WEBHOOK_SIGNATURE"] = "0" * 64
-        res = self.client.generic("POST", reverse("payment-webhook"), body, content_type="application/json", **headers)
-        self.assertEqual(res.status_code, 401)
-        self.assertEqual(WebhookEvent.objects.get().status, "rejected")
+    def assert_refused(self, reason, **responses):
+        res, _ = self.status(self.tx, **responses)
+        self.assertEqual(res.json()["status"], "failed")
         self.assertFalse(has_active_subscription(self.user))
-
-    def test_live_webhook_ignored_with_sandbox_keys(self):
-        self.checkout()
-        tx = Transaction.objects.get()
-        payload = {"id": "evt-live", "event": "payment.success", "data": {"transaction": {"reference": tx.reference}, "environment": "live"}}
-        body, headers = signed(payload)
-        res = self.client.generic("POST", reverse("payment-webhook"), body, content_type="application/json", **headers)
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(WebhookEvent.objects.get().status, "ignored")
-        self.assertFalse(has_active_subscription(self.user))
+        self.tx.refresh_from_db()
+        self.assertIn(reason, self.tx.failure_reason)
 
     def test_amount_too_low_refused(self):
-        self.checkout()
-        tx = Transaction.objects.get()
-        with mock.patch("apps.payments.geniuspay.get_payment", return_value={"status": "completed", "amount": 100}):
-            res = self.client.get(reverse("payment-status", args=[tx.public_id]))
-        self.assertEqual(res.data["status"], "failed")
-        self.assertFalse(has_active_subscription(self.user))
+        self.assert_refused("Montant", **{"/checkout/sessions/": session(self.tx, "complete", paid=300),
+                                          "/collections/": collection(self.tx)})
 
-    def test_refund_revokes_access(self):
-        self.checkout()
-        tx = Transaction.objects.get()
-        with mock.patch("apps.payments.geniuspay.get_payment", return_value={"status": "completed", "amount": 1500}):
-            self.client.get(reverse("payment-status", args=[tx.public_id]))
-        self.assertTrue(has_active_subscription(self.user))
-        from .services import apply_provider_data
-        apply_provider_data(tx.pk, {"status": "refunded"}, source="test")
-        tx.refresh_from_db()
-        self.assertEqual(tx.status, "refunded")
-        self.assertFalse(has_active_subscription(self.user))
+    def test_other_currency_refused(self):
+        self.assert_refused("Devise", **{"/checkout/sessions/": session(self.tx, "complete", currency="XOF"),
+                                         "/collections/": collection(self.tx)})
 
-    def test_expired_after_24h(self):
-        self.checkout()
+    def test_other_session_refused(self):
+        self.assert_refused("Référence", **{
+            "/checkout/sessions/": session(self.tx, "complete", client_reference="00000000-0000-0000-0000-000000000000"),
+            "/collections/": collection(self.tx)})
+
+    def test_collection_not_succeeded_refused(self):
+        self.assert_refused("Encaissement", **{"/checkout/sessions/": session(self.tx, "complete"),
+                                               "/collections/": collection(self.tx, status="processing")})
+
+    @override_settings(MONERAILS_API_KEY="mr_live_abc123")
+    def test_test_payment_refused_with_live_key(self):
+        self.assert_refused("test", **{"/checkout/sessions/": session(self.tx, "complete", livemode=False),
+                                       "/collections/": collection(self.tx)})
+
+    def test_expired_session(self):
+        res, _ = self.status(self.tx, **{"/checkout/sessions/": session(self.tx, "expired")})
+        self.assertEqual(res.json()["status"], "expired")
+
+    def test_cdf_amounts_converted_from_centimes(self):
+        Transaction.objects.all().delete()
+        cache.clear()
+        self.checkout(country="CD", client_reference="cdf-12345678")
         tx = Transaction.objects.get()
-        Transaction.objects.filter(pk=tx.pk).update(created_at=timezone.now() - timedelta(hours=25))
-        from .services import expire_stale
-        with mock.patch("apps.payments.geniuspay.get_payment", return_value={"status": "pending"}):
-            expire_stale()
+        res, _ = self.status(tx, **{"/checkout/sessions/": session(tx, "complete"), "/collections/": collection(tx)})
+        self.assertEqual(res.json()["status"], "completed")
         tx.refresh_from_db()
-        self.assertEqual(tx.status, "expired")
+        self.assertEqual((tx.amount, tx.amount_received, tx.fees), (1900, 1900, 25))
+
+    def test_provider_unreachable_keeps_pending(self):
+        res, _ = self.status(self.tx, **{"/checkout/sessions/": http_error(503, "provider_unavailable")})
+        self.assertEqual(res.json()["status"], "pending")
 
     def test_other_user_cannot_see_transaction(self):
-        self.checkout()
-        tx = Transaction.objects.get()
         other = User.objects.create_user("autre@example.com", "Drama-Secret-2026")
         self.client.force_authenticate(other)
-        self.assertEqual(self.client.get(reverse("payment-status", args=[tx.public_id])).status_code, 404)
+        self.assertEqual(self.client.get(reverse("payment-status", args=[self.tx.public_id])).status_code, 404)
 
-    def test_revenue_dashboard_renders(self):
-        admin_user = User.objects.create_superuser("admin@example.com", "Drama-Secret-2026")
-        self.client.force_login(admin_user)
-        res = self.client.get("/admin/payments/revenuereport/?period=all", SERVER_NAME="localhost")
+
+class WebhookTests(PaymentTestCase):
+    def setUp(self):
+        super().setUp()
+        self.checkout()
+        self.tx = Transaction.objects.get()
+        self.client.force_authenticate(None)
+
+    def event(self, type_="checkout.session.completed", livemode=False, obj=None, event_id="evt_1"):
+        return {
+            "id": event_id, "object": "event", "type": type_, "livemode": livemode, "created_at": "2026-12-15T10:00:00Z",
+            "data": {"object": obj or session(self.tx, "complete")},
+        }
+
+    def post(self, payload, header=None, **responses):
+        body = json.dumps(payload).encode()
+        fake, sent = router(**responses)
+        with mock.patch("apps.payments.monerails.urllib.request.urlopen", side_effect=fake):
+            res = self.client.post(
+                reverse("payment-webhook"), data=body, content_type="application/json",
+                HTTP_MONERAIL_SIGNATURE=header if header is not None else signature_header(body),
+            )
+        return res, sent
+
+    def confirmed(self):
+        return {"/checkout/sessions/": session(self.tx, "complete"), "/collections/": collection(self.tx)}
+
+    def test_valid_event_rechecks_api_and_unlocks(self):
+        res, sent = self.post(self.event(), **self.confirmed())
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, "Revenus des abonnements")
+        self.assertTrue(any("/checkout/sessions/" in r.full_url for r in sent))  # jamais sur la seule parole du webhook
+        self.tx.refresh_from_db()
+        self.assertEqual(self.tx.status, Transaction.STATUS_COMPLETED)
+        self.assertEqual(WebhookEvent.objects.get().status, WebhookEvent.STATUS_PROCESSED)
+
+    def test_bad_signature_rejected_and_traced(self):
+        res, sent = self.post(self.event(), header="t=1,v1=abc")
+        self.assertEqual(res.status_code, 401)
+        self.assertEqual(sent, [])
+        self.assertEqual(WebhookEvent.objects.get().status, WebhookEvent.STATUS_REJECTED)
+        self.assertFalse(has_active_subscription(self.user))
+
+    def test_old_signature_rejected(self):
+        payload = self.event()
+        body = json.dumps(payload).encode()
+        res, _ = self.post(payload, header=signature_header(body, ts=time.time() - 600))
+        self.assertEqual(res.status_code, 401)
+
+    def test_secret_rotation_accepts_either_signature(self):
+        payload = self.event()
+        body = json.dumps(payload).encode()
+        good = signature_header(body).split(",")[1]
+        res, _ = self.post(payload, header=f"t={int(time.time())},v1=deadbeef,{good}", **self.confirmed())
+        self.assertEqual(res.status_code, 200)
+
+    def test_duplicate_event_processed_once(self):
+        self.post(self.event(), **self.confirmed())
+        res, sent = self.post(self.event(), **self.confirmed())
+        self.assertEqual(res.json()["detail"], "Déjà reçu")
+        self.assertEqual(sent, [])
+        self.assertEqual(self.user.subscriptions.count(), 1)
+
+    def test_live_event_ignored_with_test_key(self):
+        res, sent = self.post(self.event(livemode=True))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(sent, [])
+        self.assertEqual(WebhookEvent.objects.get().status, WebhookEvent.STATUS_IGNORED)
+
+    def test_collection_event_found_by_metadata(self):
+        obj = {**collection(self.tx), "metadata": {"transaction_id": str(self.tx.public_id)}}
+        res, _ = self.post(self.event("collection.succeeded", obj=obj, event_id="evt_2"), **self.confirmed())
+        self.assertEqual(res.status_code, 200)
+        self.tx.refresh_from_db()
+        self.assertEqual(self.tx.status, Transaction.STATUS_COMPLETED)
+
+
+class SyncTests(PaymentTestCase):
+    def test_stale_open_transactions_expire(self):
+        self.checkout()
+        tx = Transaction.objects.get()
+        Transaction.objects.filter(pk=tx.pk).update(created_at=timezone.now() - timedelta(hours=3))
+        fake, _ = router(**{"/checkout/sessions/": session(tx)})
+        from .services import expire_stale
+
+        with mock.patch("apps.payments.monerails.urllib.request.urlopen", side_effect=fake):
+            self.assertEqual(expire_stale(), 0)  # la session ouverte dépassée est close par apply_session
+        tx.refresh_from_db()
+        self.assertEqual(tx.status, Transaction.STATUS_EXPIRED)
+        self.assertTrue(TransactionEvent.objects.filter(transaction=tx, type=TransactionEvent.EXPIRED).exists())

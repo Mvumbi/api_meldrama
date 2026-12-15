@@ -45,7 +45,7 @@ class CountriesThrottle(AnonRateThrottle):
 
 
 class WebhookThrottle(SimpleRateThrottle):
-    """Notifications GeniusPay : limite par IP pour encaisser les tentatives de saturation."""
+    """Notifications Monerails : limite par IP pour encaisser les tentatives de saturation."""
 
     scope = "payment_webhook"
 

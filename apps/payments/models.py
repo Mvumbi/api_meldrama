@@ -70,10 +70,10 @@ class Operator(models.Model):
     code = models.SlugField("code", max_length=30, help_text="Identifiant interne, ex. mtn, airtel, orange.")
     name = models.CharField("nom affiché", max_length=60)
     provider_code = models.CharField(
-        "code opérateur GeniusPay",
+        "code opérateur (ancien)",
         max_length=40,
         blank=True,
-        help_text="Valeur mmo_provider (ex. MTN_MOMO_COG). Vide : GeniusPay le détecte avec le numéro.",
+        help_text="Inutilisé : avec Monerails, le client choisit son opérateur sur la page de paiement.",
     )
     prefixes = models.CharField(
         "préfixes",
@@ -167,8 +167,8 @@ class Transaction(models.Model):
     amount_received = models.PositiveIntegerField("montant confirmé", null=True, blank=True)
 
     status = models.CharField("statut", max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
-    reference = models.CharField("référence GeniusPay", max_length=64, blank=True, db_index=True)
-    provider_status = models.CharField("statut GeniusPay", max_length=30, blank=True)
+    reference = models.CharField("référence du prestataire", max_length=64, blank=True, db_index=True)
+    provider_status = models.CharField("statut chez le prestataire", max_length=30, blank=True)
     environment = models.CharField("environnement", max_length=10, blank=True)
     checkout_url = models.URLField("page de paiement", max_length=500, blank=True)
     failure_reason = models.CharField("motif d'échec", max_length=255, blank=True)
@@ -225,10 +225,10 @@ class TransactionEvent(models.Model):
     EXPIRED = "expired"
     TYPE_CHOICES = [
         (CREATED, "Créée"),
-        (SENT, "Envoyée à GeniusPay"),
-        (PROVIDER_ERROR, "Erreur GeniusPay"),
+        (SENT, "Envoyée au prestataire"),
+        (PROVIDER_ERROR, "Erreur du prestataire"),
         (STATUS_CHANGED, "Changement de statut"),
-        (CHECKED, "Vérifiée auprès de GeniusPay"),
+        (CHECKED, "Vérifiée auprès du prestataire"),
         (WEBHOOK, "Notification reçue"),
         (SUBSCRIPTION_GRANTED, "Abonnement activé"),
         (SUBSCRIPTION_REVOKED, "Abonnement retiré"),
@@ -253,7 +253,7 @@ class TransactionEvent(models.Model):
 
 
 class ProviderCall(models.Model):
-    """Chaque appel à l'API GeniusPay (sans jamais stocker les clés)."""
+    """Chaque appel à l'API du prestataire de paiement (Monerails), sans jamais stocker les clés."""
 
     transaction = models.ForeignKey(
         Transaction, on_delete=models.SET_NULL, null=True, blank=True, related_name="provider_calls"
@@ -269,8 +269,8 @@ class ProviderCall(models.Model):
     created_at = models.DateTimeField("le", auto_now_add=True, db_index=True)
 
     class Meta:
-        verbose_name = "appel GeniusPay"
-        verbose_name_plural = "appels GeniusPay"
+        verbose_name = "appel au prestataire"
+        verbose_name_plural = "appels au prestataire"
         ordering = ["-created_at"]
 
     def __str__(self):
@@ -278,7 +278,7 @@ class ProviderCall(models.Model):
 
 
 class WebhookEvent(models.Model):
-    """Toutes les notifications reçues de GeniusPay, valides ou non (trace de sécurité)."""
+    """Toutes les notifications reçues du prestataire (Monerails), valides ou non (trace de sécurité)."""
 
     STATUS_RECEIVED = "received"
     STATUS_PROCESSED = "processed"
@@ -310,8 +310,8 @@ class WebhookEvent(models.Model):
     processed_at = models.DateTimeField("traitée le", null=True, blank=True)
 
     class Meta:
-        verbose_name = "notification GeniusPay"
-        verbose_name_plural = "notifications GeniusPay"
+        verbose_name = "notification de paiement"
+        verbose_name_plural = "notifications de paiement"
         ordering = ["-received_at"]
 
     def __str__(self):

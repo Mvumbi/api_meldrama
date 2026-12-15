@@ -129,3 +129,20 @@ class Visit(models.Model):
 
     def __str__(self):
         return f"{self.day} — {self.country_code or '??'} {self.city} — {self.get_device_type_display()}"
+
+
+class NotificationState(models.Model):
+    """Dernière fois qu'un membre de l'équipe a ouvert ses notifications (le reste est calculé)."""
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="admin_notification_state",
+        verbose_name="compte",
+    )
+    seen_at = models.DateTimeField("notifications lues jusqu'au", null=True, blank=True)
+
+    class Meta:
+        verbose_name = "état des notifications"
+        verbose_name_plural = "états des notifications"
+
+    def __str__(self):
+        return f"{self.user} — {self.seen_at or 'jamais'}"

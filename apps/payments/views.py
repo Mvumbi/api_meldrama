@@ -13,8 +13,8 @@ from rest_framework.views import APIView
 
 from apps.subscriptions.services import subscription_status
 
-from . import geniuspay
-from .models import Country, Transaction, WebhookEvent
+from . import monerails
+from .models import Transaction, WebhookEvent
 from .security import (
     CheckoutBurstThrottle,
     CheckoutHourlyThrottle,
@@ -28,15 +28,15 @@ from .serializers import CheckoutSerializer, CountrySerializer, transaction_payl
 from .services import (
     PaymentError,
     create_checkout,
-    extract_transaction_data,
     find_transaction,
+    payable_countries,
     process_webhook,
     refresh_from_provider,
     run_in_background,
 )
 
 logger = logging.getLogger("apps.payments")
-COUNTRIES_CACHE_KEY = "payments:countries:v1"
+COUNTRIES_CACHE_KEY = "payments:countries:v2"
 
 
 def _payload(tx, user):
@@ -53,10 +53,12 @@ class CountriesView(APIView):
     def get(self, request):
         data = cache.get(COUNTRIES_CACHE_KEY)
         if data is None:
-            countries = Country.objects.filter(is_active=True).prefetch_related("operators")
+            # Seulement les pays où Monerails peut encaisser dans une devise facturée (XAF, XOF, CDF).
+            countries = payable_countries().prefetch_related("operators")
             data = {
                 "countries": CountrySerializer(countries, many=True, context={"request": request}).data,
-                "card_gateway": settings.GENIUSPAY_CARD_GATEWAY or "card",
+                "provider": "monerails",
+                "card": False,
             }
             cache.set(COUNTRIES_CACHE_KEY, data, 600)
         return Response(data)
@@ -75,10 +77,7 @@ class CheckoutView(APIView):
             tx = create_checkout(
                 user=request.user,
                 plan=data["plan"],
-                method=data["method"],
                 country_code=data.get("country", ""),
-                operator_code=data.get("operator", ""),
-                phone=data.get("phone", ""),
                 series=data.get("series"),
                 client_reference=data.get("client_reference", ""),
                 ip=client_ip(request),
@@ -90,7 +89,7 @@ class CheckoutView(APIView):
 
 
 class TransactionStatusView(APIView):
-    """Suivi d'une transaction par son propriétaire (revérifiée auprès de GeniusPay si ouverte)."""
+    """Suivi d'une transaction par son propriétaire (revérifiée auprès de Monerails si ouverte)."""
 
     throttle_classes = [PaymentStatusThrottle]
 
@@ -100,12 +99,17 @@ class TransactionStatusView(APIView):
         return Response(_payload(tx, request.user))
 
 
-SAFE_HEADERS = ("X-Webhook-Event", "X-Webhook-Timestamp", "X-Webhook-Environment", "User-Agent", "Content-Type")
+SAFE_HEADERS = ("Monerail-Event-Id", "Monerail-Event-Type", "Monerail-Delivery-Attempt", "User-Agent", "Content-Type")
+HANDLED_EVENTS = ("checkout.session.", "collection.")
 
 
 @method_decorator(csrf_exempt, name="dispatch")
-class GeniusPayWebhookView(APIView):
-    """Notifications GeniusPay : tout est enregistré, seules les signatures valides sont traitées."""
+class MonerailsWebhookView(APIView):
+    """Notifications Monerails : tout est enregistré, seules les signatures valides sont traitées.
+
+    Monerails attend une réponse 2xx en moins de 10 s : le traitement (revérification auprès de l'API)
+    se fait juste après la réponse. Un même événement peut arriver plusieurs fois : il n'est traité qu'une fois.
+    """
 
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
@@ -126,9 +130,7 @@ class GeniusPayWebhookView(APIView):
         except (ValueError, UnicodeDecodeError):
             payload = None
 
-        valid = geniuspay.verify_signature(
-            raw, request.headers.get("X-Webhook-Timestamp", ""), request.headers.get("X-Webhook-Signature", "")
-        )
+        valid = monerails.verify_signature(raw, request.headers.get("Monerail-Signature", ""))
         if not valid or payload is None:
             # Trace de sécurité, contenu tronqué pour ne pas laisser remplir la base.
             WebhookEvent.objects.create(
@@ -137,23 +139,21 @@ class GeniusPayWebhookView(APIView):
                 headers=headers,
                 ip_address=ip,
                 payload={"raw": raw[:2000].decode(errors="replace")},
-                error="Signature invalide" if not valid else "Contenu illisible",
+                error="Signature invalide ou trop ancienne" if not valid else "Contenu illisible",
             )
-            logger.warning("Webhook GeniusPay refusé depuis %s", ip)
+            logger.warning("Webhook Monerails refusé depuis %s", ip)
             return Response({"detail": "Invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
 
-        event_type = str(payload.get("event") or request.headers.get("X-Webhook-Event") or "")[:50]
-        data, tx_data = extract_transaction_data(payload)
-        environment = str(data.get("environment") or request.headers.get("X-Webhook-Environment") or "")[:10]
-        reference = str(tx_data.get("reference") or "")[:64]
-        event_id = str(
-            payload.get("id") or f"{event_type}:{reference or tx_data.get('id', '')}:{payload.get('timestamp', '')}"
-        )[:120]
+        event_type = str(payload.get("type") or request.headers.get("Monerail-Event-Type") or "")[:50]
+        obj = (payload.get("data") or {}).get("object") if isinstance(payload.get("data"), dict) else None
+        obj = obj if isinstance(obj, dict) else {}
+        livemode = payload.get("livemode") is True
+        environment = "live" if livemode else "test"
+        event_id = str(payload.get("id") or request.headers.get("Monerail-Event-Id") or "")[:120] or None
 
-        # Une notification sandbox n'agit jamais sur la production (et inversement).
-        expected_env = geniuspay.key_environment()
-        mismatch = environment in ("sandbox", "live") and environment != expected_env
-        tx = None if mismatch else find_transaction(tx_data)
+        # Un événement de test n'agit jamais sur la production (et inversement).
+        mismatch = environment != monerails.key_mode()
+        tx = None if mismatch else find_transaction(obj)
 
         try:
             with db_transaction.atomic():
@@ -161,19 +161,19 @@ class GeniusPayWebhookView(APIView):
                     event_id=event_id,
                     event_type=event_type,
                     environment=environment,
-                    reference=reference,
+                    reference=str(obj.get("id") or "")[:64],
                     transaction=tx,
                     signature_valid=True,
                     status=WebhookEvent.STATUS_IGNORED if mismatch else WebhookEvent.STATUS_RECEIVED,
                     payload=payload,
                     headers=headers,
                     ip_address=ip,
-                    error="Environnement différent" if mismatch else "",
+                    error="Mode test/live différent" if mismatch else "",
                 )
         except IntegrityError:
-            return Response({"detail": "Déjà reçu"})  # renvoi de GeniusPay : déjà enregistré
+            return Response({"detail": "Déjà reçu"})  # renvoi de Monerails : déjà enregistré
 
-        if not mismatch and event_type.startswith("payment."):
+        if not mismatch and event_type.startswith(HANDLED_EVENTS):
             run_in_background(process_webhook, webhook.pk)
         elif not mismatch:
             WebhookEvent.objects.filter(pk=webhook.pk).update(status=WebhookEvent.STATUS_IGNORED, error="Événement non géré")

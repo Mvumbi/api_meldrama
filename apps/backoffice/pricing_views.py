@@ -25,12 +25,16 @@ def pricing_payload():
         "usd_rate": float(pricing.usd_rate),
         "rounding_step": pricing.rounding_step,
         "rounding_choices": [c for c, _ in PricingSettings.STEP_CHOICES],
+        "cdf_rate": float(pricing.cdf_rate),
+        "cdf_rounding_step": pricing.cdf_rounding_step,
+        "cdf_rounding_choices": [c for c, _ in PricingSettings.CDF_STEP_CHOICES],
         "minimum_usd": float(minimum_usd(pricing)),
         "updated_at": pricing.updated_at.isoformat() if pricing.updated_at else None,
         "plans": [
             {
                 "code": p.code, "name": p.name, "duration_days": p.duration_days, "is_active": p.is_active,
                 "price_usd": float(p.price_usd), "price_local": local_amount(p.price_usd, pricing),
+                "price_cdf": local_amount(p.price_usd, pricing, "CDF"),
             }
             for p in Plan.objects.all()
         ],
@@ -45,7 +49,10 @@ class PricingView(AdminAPIView):
 
     def patch(self, request):
         pricing = PricingSettings.load()
-        before = {"usd_rate": str(pricing.usd_rate), "rounding_step": pricing.rounding_step}
+        before = {
+            "usd_rate": str(pricing.usd_rate), "rounding_step": pricing.rounding_step,
+            "cdf_rate": str(pricing.cdf_rate), "cdf_rounding_step": pricing.cdf_rounding_step,
+        }
         if "usd_rate" in request.data:
             rate = _decimal(request.data.get("usd_rate"))
             if rate is None or not Decimal("100") <= rate <= Decimal("2000"):
@@ -59,11 +66,27 @@ class PricingView(AdminAPIView):
             if step not in dict(PricingSettings.STEP_CHOICES):
                 return Response({"detail": "Arrondi invalide."}, status=400)
             pricing.rounding_step = step
+        if "cdf_rate" in request.data:
+            rate = _decimal(request.data.get("cdf_rate"))
+            if rate is None or not Decimal("500") <= rate <= Decimal("20000"):
+                return Response({"detail": "Taux invalide : entre 500 et 20 000 FC pour 1 $."}, status=400)
+            pricing.cdf_rate = rate.quantize(Decimal("0.01"))
+        if "cdf_rounding_step" in request.data:
+            try:
+                cdf_step = int(request.data.get("cdf_rounding_step"))
+            except (TypeError, ValueError):
+                cdf_step = 0
+            if cdf_step not in dict(PricingSettings.CDF_STEP_CHOICES):
+                return Response({"detail": "Arrondi invalide."}, status=400)
+            pricing.cdf_rounding_step = cdf_step
         with transaction.atomic():
             pricing.save()
             recompute_plan_prices()
         log_action(request, "pricing.update", None, target_type="pricing", target_repr=str(pricing), details={
-            "avant": before, "après": {"usd_rate": str(pricing.usd_rate), "rounding_step": pricing.rounding_step},
+            "avant": before, "après": {
+                "usd_rate": str(pricing.usd_rate), "rounding_step": pricing.rounding_step,
+                "cdf_rate": str(pricing.cdf_rate), "cdf_rounding_step": pricing.cdf_rounding_step,
+            },
         })
         return Response(pricing_payload())
 

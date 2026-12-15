@@ -74,9 +74,24 @@ def _log_call(transaction, method, path, status, ok, started, body, response, er
         logger.exception("Impossible d'enregistrer l'appel GeniusPay")
 
 
+def keys_problem():
+    """Clé mal copiée (ex. « pk_live_x… » recopiée masquée depuis le tableau de bord GeniusPay) : on le dit
+    clairement au lieu d'un faux « GeniusPay injoignable ». Ne renvoie jamais la valeur de la clé."""
+    for name in ("GENIUSPAY_API_KEY", "GENIUSPAY_API_SECRET", "GENIUSPAY_WEBHOOK_SECRET"):
+        value = str(getattr(settings, name, "") or "")
+        if value and (not value.isascii() or not value.isprintable() or any(c.isspace() for c in value)):
+            return f"{name} contient un caractère invalide (clé mal copiée ?)"
+    return ""
+
+
 def _request(method, path, body=None, *, transaction=None, idempotency_key=None):
     if not is_configured():
         raise GeniusPayError("GeniusPay n'est pas configuré (clés API manquantes).", code="NOT_CONFIGURED")
+    problem = keys_problem()
+    if problem:
+        logger.error("GeniusPay : %s", problem)
+        _log_call(transaction, method, path, None, False, time.monotonic(), body, {}, problem)
+        raise GeniusPayError(problem, code="BAD_KEY")
     url = f"{settings.GENIUSPAY_BASE_URL.rstrip('/')}{path}"
     if not url.startswith("https://"):
         raise GeniusPayError("L'adresse GeniusPay doit être en https.", code="INSECURE_URL")

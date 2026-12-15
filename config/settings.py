@@ -185,25 +185,16 @@ VIEW_MIN_SECONDS = env.int("VIEW_MIN_SECONDS", default=10)
 VIEW_DEDUP_HOURS = env.int("VIEW_DEDUP_HOURS", default=24)
 VIEW_TOKEN_MAX_AGE = env.int("VIEW_TOKEN_MAX_AGE", default=6 * 3600)
 
-# ---------------------------------------------------------------- Paiement GeniusPay
-GENIUSPAY_BASE_URL = env("GENIUSPAY_BASE_URL", default="https://geniuspay.ci/api/v1/merchant")
-GENIUSPAY_API_KEY = env("GENIUSPAY_API_KEY", default="")
-GENIUSPAY_API_SECRET = env("GENIUSPAY_API_SECRET", default="")
-GENIUSPAY_WEBHOOK_SECRET = env("GENIUSPAY_WEBHOOK_SECRET", default="")
-# Devise : les prix sont en dollars, le débit toujours en XOF (= XAF), calculé avec le taux du
-# tableau de bord (apps/subscriptions/pricing.py). Ce réglage n'est plus utilisé, gardé pour compatibilité.
-GENIUSPAY_CURRENCY = env("GENIUSPAY_CURRENCY", default="XOF")
-GENIUSPAY_TIMEOUT = env.int("GENIUSPAY_TIMEOUT", default=20)
-GENIUSPAY_WEBHOOK_TOLERANCE = env.int("GENIUSPAY_WEBHOOK_TOLERANCE", default=300)  # secondes
-# Carte bancaire : payment_method envoyé ("card"). Passerelle imposée : vide par défaut,
-# GeniusPay refuse "stripe" dans le champ gateway et choisit lui-même la passerelle carte active.
-GENIUSPAY_CARD_GATEWAY = env("GENIUSPAY_CARD_GATEWAY", default="")
-GENIUSPAY_CARD_PAYMENT_METHOD = env("GENIUSPAY_CARD_PAYMENT_METHOD", default="card")
-# True : le client est toujours envoyé sur la page de paiement sécurisée GeniusPay (checkout_url).
-# False : mode direct (passerelle imposée, demande envoyée directement à l'opérateur).
-GENIUSPAY_HOSTED_CHECKOUT = env.bool("GENIUSPAY_HOSTED_CHECKOUT", default=True)
-# Le lien de paiement GeniusPay expire après 24 h.
-PAYMENT_PENDING_MINUTES = env.int("PAYMENT_PENDING_MINUTES", default=1440)
+# ---------------------------------------------------------------- Paiement Monerails
+# Encaissement Mobile Money par page de paiement hébergée (https://docs.monerails.com/).
+# La clé secrète (mr_test_… ou mr_live_…) ne quitte jamais le serveur ; le mode vient de la clé.
+MONERAILS_BASE_URL = env("MONERAILS_BASE_URL", default="https://api.monerails.com/v1")
+MONERAILS_API_KEY = env("MONERAILS_API_KEY", default="")
+# Secret du point de réception des notifications (commence par whsec_), utilisé tel quel.
+MONERAILS_WEBHOOK_SECRET = env("MONERAILS_WEBHOOK_SECRET", default="")
+MONERAILS_TIMEOUT = env.int("MONERAILS_TIMEOUT", default=20)
+# Durée de validité de la page de paiement Monerails (minutes, 5 au minimum).
+PAYMENT_PENDING_MINUTES = max(5, env.int("PAYMENT_PENDING_MINUTES", default=60))
 PAYMENT_MAX_OPEN_PER_USER = env.int("PAYMENT_MAX_OPEN_PER_USER", default=3)
 PAYMENT_MAX_PER_DAY = env.int("PAYMENT_MAX_PER_DAY", default=15)
 PAYMENT_WEBHOOK_MAX_BYTES = env.int("PAYMENT_WEBHOOK_MAX_BYTES", default=65536)
