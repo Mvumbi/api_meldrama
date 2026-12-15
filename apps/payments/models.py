@@ -108,6 +108,19 @@ class Operator(models.Model):
         return [p.strip() for p in self.prefixes.split(",") if p.strip().isdigit()]
 
 
+# Devises enregistrées en centimes dans Transaction.amount / fees / net_amount (cartes en dollars).
+CENT_CURRENCIES = {"USD"}
+
+
+def major_amount(value, currency):
+    """Montant enregistré → montant réel à afficher (0,82 pour 82 centimes de dollar)."""
+    if value is None:
+        return None
+    if currency in CENT_CURRENCIES:
+        return round(value / 100, 2)
+    return value
+
+
 class Transaction(models.Model):
     """Une tentative de paiement d'abonnement, du clic sur « Payer » jusqu'à l'activation."""
 
@@ -157,7 +170,7 @@ class Transaction(models.Model):
     gateway = models.CharField("passerelle demandée", max_length=20, blank=True)
     provider_gateway = models.CharField("passerelle utilisée", max_length=30, blank=True)
 
-    amount = models.PositiveIntegerField("montant")
+    amount = models.PositiveIntegerField("montant")  # unités entières ; centimes pour USD (carte)
     currency = models.CharField("devise", max_length=3, default="XAF")
     # Prix affiché au client et taux utilisé au moment du paiement (preuve du calcul du montant).
     amount_usd = models.DecimalField("prix en dollars", max_digits=7, decimal_places=2, null=True, blank=True)
@@ -196,7 +209,7 @@ class Transaction(models.Model):
         ]
 
     def __str__(self):
-        return f"{self.reference or self.public_id} — {self.amount} {self.currency} ({self.get_status_display()})"
+        return f"{self.reference or self.public_id} — {major_amount(self.amount, self.currency)} {self.currency} ({self.get_status_display()})"
 
     @property
     def is_final(self):

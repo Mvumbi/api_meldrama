@@ -33,6 +33,10 @@ STATUS_COLORS = {
 
 
 def money(amount, currency=""):
+    """Montant enregistré → texte. Les dollars (carte) sont en centimes : 82 → « 0,82 USD »."""
+    if currency == "USD":
+        value = f"{(amount or 0) / 100:,.2f}".replace(",", " ").replace(".", ",")
+        return f"{value} USD"
     value = f"{int(amount or 0):,}".replace(",", " ")
     return f"{value} {currency}".strip()
 

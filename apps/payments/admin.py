@@ -152,6 +152,8 @@ class TransactionAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
 
     @admin.display(description="montant", ordering="amount")
     def amount_display(self, obj):
+        if obj.currency == "USD":
+            return f"{obj.amount / 100:.2f} USD".replace(".", ",")
         return f"{obj.amount:,} {obj.currency}".replace(",", " ")
 
     @admin.display(description="statut", ordering="status")

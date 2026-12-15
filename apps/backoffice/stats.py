@@ -9,7 +9,7 @@ from django.db.models.functions import TruncDate, TruncMonth
 from django.utils import timezone
 
 from apps.catalog.models import Episode, EpisodeView, Series
-from apps.payments.models import Transaction
+from apps.payments.models import Transaction, major_amount
 from apps.subscriptions.models import Subscription
 
 from .models import Visit
@@ -113,8 +113,9 @@ def revenue_by_currency(qs):
         amount=Sum("amount"), fees=Sum("fees"), net=Sum("net_amount"), count=Count("id"),
     ).order_by("-amount")
     return [
-        {"currency": r["currency"], "amount": r["amount"] or 0, "fees": r["fees"] or 0,
-         "net": r["net"] or 0, "count": r["count"]}
+        {"currency": r["currency"], "amount": major_amount(r["amount"] or 0, r["currency"]),
+         "fees": major_amount(r["fees"] or 0, r["currency"]),
+         "net": major_amount(r["net"] or 0, r["currency"]), "count": r["count"]}
         for r in rows
     ]
 
@@ -162,6 +163,8 @@ def overview(period: Period) -> dict:
     revenue_series = _series_from(
         completed.filter(currency=main_currency).annotate(total=Sum("amount")), period,
     )
+    for point in revenue_series:  # dollars enregistrés en centimes
+        point["value"] = major_amount(point["value"], main_currency)
     visitors_series = _series_from(
         Visit.objects.filter(day__gte=period.start, day__lte=period.end)
         .annotate(bucket=_visit_trunc(period)).values("bucket").annotate(total=Count("visitor", distinct=True)),
@@ -240,7 +243,8 @@ def revenue_by_series(period: Period, limit=10):
     )
     out = [
         {"id": r["series"], "title": r["series__title"] or "Sans série (abonnement direct)",
-         "slug": r["series__slug"] or "", "currency": r["currency"], "amount": r["amount"] or 0, "count": r["count"]}
+         "slug": r["series__slug"] or "", "currency": r["currency"],
+         "amount": major_amount(r["amount"] or 0, r["currency"]), "count": r["count"]}
         for r in rows
     ]
     return out[:limit]
@@ -322,7 +326,7 @@ def series_table(period: Period, search="", ordering="views"):
     sales = defaultdict(int)
     for r in (completed_in(period).filter(series__in=ids).values("series", "currency")
               .annotate(amount=Sum("amount"), n=Count("id"))):
-        revenue[r["series"]].append({"currency": r["currency"], "amount": r["amount"] or 0})
+        revenue[r["series"]].append({"currency": r["currency"], "amount": major_amount(r["amount"] or 0, r["currency"])})
         sales[r["series"]] += r["n"]
 
     rows = [
@@ -370,12 +374,12 @@ def transaction_row(t: Transaction) -> dict:
         "operator": t.operator.name if t.operator_id else "",
         "country_code": (t.country.code if t.country_id else t.country_code) or "",
         "phone": mask_phone(t.phone),
-        "amount": t.amount,
+        "amount": major_amount(t.amount, t.currency),
         "currency": t.currency,
         "amount_usd": float(t.amount_usd) if t.amount_usd is not None else None,
         "usd_rate": float(t.usd_rate) if t.usd_rate is not None else None,
-        "fees": t.fees,
-        "net_amount": t.net_amount,
+        "fees": major_amount(t.fees, t.currency),
+        "net_amount": major_amount(t.net_amount, t.currency),
         "status": t.status,
         "status_label": t.get_status_display(),
         "reference": t.reference,

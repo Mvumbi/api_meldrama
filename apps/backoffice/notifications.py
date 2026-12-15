@@ -21,6 +21,11 @@ CURRENCY_LABELS = {"XAF": "FCFA", "XOF": "FCFA", "CDF": "FC"}
 
 
 def money(amount, currency) -> str:
+    if currency == "USD":  # carte : centimes de dollar
+        try:
+            return f"{int(amount) / 100:.2f}".replace(".", ",") + " $"
+        except (TypeError, ValueError):
+            return f"{amount} $"
     try:
         value = f"{int(amount):,}".replace(",", " ")
     except (TypeError, ValueError):

@@ -193,6 +193,15 @@ MONERAILS_API_KEY = env("MONERAILS_API_KEY", default="")
 # Secret du point de réception des notifications (commence par whsec_), utilisé tel quel.
 MONERAILS_WEBHOOK_SECRET = env("MONERAILS_WEBHOOK_SECRET", default="")
 MONERAILS_TIMEOUT = env.int("MONERAILS_TIMEOUT", default=20)
+
+# MaishaPay — paiement par carte bancaire (page hébergée CyberSource, montant en dollars)
+MAISHAPAY_BASE_URL = env("MAISHAPAY_BASE_URL", default="https://marchand.maishapay.online/api")
+MAISHAPAY_PUBLIC_KEY = env("MAISHAPAY_PUBLIC_KEY", default="")
+MAISHAPAY_SECRET_KEY = env("MAISHAPAY_SECRET_KEY", default="")
+MAISHAPAY_GATEWAY_MODE = env("MAISHAPAY_GATEWAY_MODE", default="0")  # 0 = bac à sable, 1 = production
+MAISHAPAY_TIMEOUT = env.int("MAISHAPAY_TIMEOUT", default=25)
+# Adresse publique de l'API où MaishaPay renvoie le client après la carte (la référence y est ajoutée).
+MAISHAPAY_CALLBACK_URL = env("MAISHAPAY_CALLBACK_URL", default="")
 # Durée de validité de la page de paiement Monerails (minutes, 5 au minimum).
 PAYMENT_PENDING_MINUTES = max(5, env.int("PAYMENT_PENDING_MINUTES", default=60))
 PAYMENT_MAX_OPEN_PER_USER = env.int("PAYMENT_MAX_OPEN_PER_USER", default=3)

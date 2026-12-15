@@ -4,6 +4,7 @@ import logging
 from django.conf import settings
 from django.core.cache import cache
 from django.db import IntegrityError, transaction as db_transaction
+from django.http import HttpResponseRedirect
 from django.shortcuts import get_object_or_404
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
@@ -13,8 +14,8 @@ from rest_framework.views import APIView
 
 from apps.subscriptions.services import subscription_status
 
-from . import monerails
-from .models import Transaction, WebhookEvent
+from . import maishapay, monerails
+from .models import Transaction, TransactionEvent, WebhookEvent
 from .security import (
     CheckoutBurstThrottle,
     CheckoutHourlyThrottle,
@@ -27,7 +28,9 @@ from .security import (
 from .serializers import CheckoutSerializer, CountrySerializer, transaction_payload
 from .services import (
     PaymentError,
+    confirm_card_with_provider,
     create_checkout,
+    log_event,
     find_transaction,
     payable_countries,
     process_webhook,
@@ -36,7 +39,7 @@ from .services import (
 )
 
 logger = logging.getLogger("apps.payments")
-COUNTRIES_CACHE_KEY = "payments:countries:v2"
+COUNTRIES_CACHE_KEY = "payments:countries:v3"
 
 
 def _payload(tx, user):
@@ -58,7 +61,10 @@ class CountriesView(APIView):
             data = {
                 "countries": CountrySerializer(countries, many=True, context={"request": request}).data,
                 "provider": "monerails",
-                "card": False,
+                # Carte bancaire : tous les pays, montant en dollars, page sécurisée MaishaPay.
+                "card": maishapay.is_configured(),
+                "card_currency": maishapay.CURRENCY,
+                "card_providers": [{"code": k, "name": v} for k, v in maishapay.CARD_PROVIDERS.items()],
             }
             cache.set(COUNTRIES_CACHE_KEY, data, 600)
         return Response(data)
@@ -80,6 +86,8 @@ class CheckoutView(APIView):
                 country_code=data.get("country", ""),
                 series=data.get("series"),
                 client_reference=data.get("client_reference", ""),
+                method=data.get("method", ""),
+                card_provider=data.get("card_provider", ""),
                 ip=client_ip(request),
                 user_agent=request.headers.get("User-Agent", ""),
             )
@@ -178,3 +186,47 @@ class MonerailsWebhookView(APIView):
         elif not mismatch:
             WebhookEvent.objects.filter(pk=webhook.pk).update(status=WebhookEvent.STATUS_IGNORED, error="Événement non géré")
         return Response({"detail": "OK"})
+
+
+CALLBACK_SAFE_PARAMS = 20
+
+
+class MaishaPayCallbackView(APIView):
+    """Retour du client après la page carte MaishaPay (GET avec paramètres, ou POST).
+
+    Rien de ce qui arrive ici n'est cru : on redemande toujours l'état réel à l'API MaishaPay
+    avec notre propre référence, puis on renvoie le client vers la page de retour du site.
+    """
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [WebhookThrottle]
+
+    def _handle(self, request, reference):
+        params = {k: str(v)[:120] for k, v in list(request.query_params.items())[:CALLBACK_SAFE_PARAMS]}
+        tx = None
+        if len(reference) == 32 and all(c in "0123456789abcdef" for c in reference):
+            tx = Transaction.objects.filter(public_id=reference, gateway=maishapay.PROVIDER).first()
+        if tx is not None:
+            log_event(tx, TransactionEvent.WEBHOOK, "Retour de la page carte MaishaPay", params=params)
+            if not tx.is_final:
+                try:
+                    tx = confirm_card_with_provider(tx, source="callback")
+                except maishapay.MaishaPayError as exc:
+                    logger.warning("Vérification MaishaPay impossible pour %s : %s", tx.public_id, exc)
+        else:
+            logger.warning("Retour MaishaPay pour une référence inconnue depuis %s", client_ip(request))
+
+        target = settings.PAYMENT_SUCCESS_URL
+        if tx is not None and tx.status in (Transaction.STATUS_FAILED, Transaction.STATUS_CANCELLED) and settings.PAYMENT_ERROR_URL:
+            target = settings.PAYMENT_ERROR_URL
+        if not target:
+            return Response({"detail": "OK", "status": tx.status if tx else "unknown"})
+        sep = "&" if "?" in target else "?"
+        return HttpResponseRedirect(f"{target}{sep}tx={tx.public_id}" if tx else target)
+
+    def get(self, request, reference):
+        return self._handle(request, reference)
+
+    def post(self, request, reference):
+        return self._handle(request, reference)

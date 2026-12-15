@@ -299,7 +299,7 @@ class TransactionExportCSVView(AdminAPIView):
         response.write("﻿")  # Excel ouvre correctement les accents
         writer = csv.writer(response, delimiter=";")
         writer.writerow(["Date", "Payée le", "Client", "Email", "Offre", "Série", "Moyen", "Opérateur", "Pays",
-                         "Montant", "Devise", "Frais", "Net", "Statut", "Référence Monerails", "Identifiant"])
+                         "Montant", "Devise", "Frais", "Net", "Statut", "Référence prestataire", "Identifiant"])
         for t in qs:
             writer.writerow([
                 timezone.localtime(t.created_at).strftime("%d/%m/%Y %H:%M"),
@@ -308,8 +308,8 @@ class TransactionExportCSVView(AdminAPIView):
                 _csv_safe(t.series.title if t.series_id else ""), t.get_method_display(),
                 _csv_safe(t.operator.name if t.operator_id else ""),
                 (t.country.code if t.country_id else t.country_code) or "",
-                t.amount, t.currency, t.fees if t.fees is not None else "", t.net_amount if t.net_amount is not None else "",
-                t.get_status_display(), t.reference, t.public_id,
+                _csv_amount(t.amount, t.currency), t.currency, _csv_amount(t.fees, t.currency),
+                _csv_amount(t.net_amount, t.currency), t.get_status_display(), t.reference, t.public_id,
             ])
         log_action(request, "report.csv", target_type="transactions", target_repr=_period_label(period))
         return response
@@ -651,6 +651,15 @@ class AuditLogView(AdminAPIView):
             "actor": a.actor.email if a.actor else "—", "target_type": a.target_type,
             "target": a.target_repr, "details": a.details, "ip": a.ip_address,
         })
+
+
+def _csv_amount(value, currency):
+    """Montant lisible dans Excel : dollars (carte) avec virgule décimale, francs en entiers."""
+    if value is None:
+        return ""
+    if currency == "USD":
+        return f"{value / 100:.2f}".replace(".", ",")
+    return value
 
 
 def _looks_like_ip(value: str) -> bool:

@@ -1,4 +1,4 @@
-"""Logique de paiement : page Monerails, vérification, activation de l'abonnement, traçabilité.
+"""Logique de paiement : Monerails (Mobile Money), MaishaPay (carte bancaire), vérification, activation.
 
 Règle d'or : seul le serveur décide. Le montant vient de l'offre en base (prix en dollars × taux),
 l'abonnement n'est activé qu'après confirmation par l'API Monerails (jamais sur la seule parole
@@ -7,6 +7,9 @@ de l'app, du retour sur la page de succès ou d'un webhook).
 Parcours : pays choisi dans l'app → session de paiement Monerails dans la devise du pays
 (XAF, XOF ou CDF) → le client choisit son opérateur et valide sur la page sécurisée → Monerails
 confirme (webhook ou vérification) → contrôles (montant, devise, référence, mode) → accès Premium.
+
+Carte bancaire (tous les pays) : montant en dollars (prix de l'offre) → page MaishaPay (CyberSource) →
+retour du client sur notre callback → vérification auprès de l'API MaishaPay → accès Premium.
 """
 
 import logging
@@ -22,7 +25,7 @@ from apps.subscriptions.models import PricingSettings
 from apps.subscriptions.pricing import local_amount, rate_for
 from apps.subscriptions.services import grant_subscription
 
-from . import monerails
+from . import maishapay, monerails
 from .models import Country, Transaction, TransactionEvent, WebhookEvent
 
 logger = logging.getLogger("apps.payments")
@@ -79,13 +82,16 @@ def _guard_against_abuse(user):
 # ------------------------------------------------------------------ Création
 
 
-def create_checkout(*, user, plan, country_code="", series=None, client_reference="", ip=None, user_agent="", **_ignored):
+def create_checkout(*, user, plan, country_code="", series=None, client_reference="", ip=None, user_agent="",
+                    method="", card_provider="", **_ignored):
     """Crée la transaction et la page de paiement Monerails.
 
     Les anciens champs envoyés par l'app (moyen, opérateur, numéro) sont ignorés : le client choisit
     son opérateur et saisit son numéro sur la page sécurisée Monerails.
     """
-    if not monerails.is_configured() or not settings.PAYMENT_SUCCESS_URL:
+    card = method == Transaction.METHOD_CARD
+    configured = maishapay.is_configured() if card else monerails.is_configured()
+    if not configured or not settings.PAYMENT_SUCCESS_URL:
         raise PaymentError("Le paiement n'est pas encore disponible. Réessaie un peu plus tard.", 503, "NOT_CONFIGURED")
 
     # Double appui ou renvoi après coupure réseau : on renvoie la même transaction.
@@ -102,6 +108,11 @@ def create_checkout(*, user, plan, country_code="", series=None, client_referenc
         raise PaymentError("Un paiement est déjà en cours de création.", 429, "IN_PROGRESS")
     try:
         _guard_against_abuse(user)
+        if card:
+            return _create_card_checkout(
+                user=user, plan=plan, country_code=(country_code or "").upper()[:2], series=series,
+                client_reference=client_reference, ip=ip, user_agent=user_agent, card_provider=card_provider,
+            )
         return _create_checkout(
             user=user, plan=plan, country_code=(country_code or "").upper()[:2], series=series,
             client_reference=client_reference, ip=ip, user_agent=user_agent,
@@ -174,6 +185,155 @@ def _create_checkout(*, user, plan, country_code, series, client_reference, ip, 
         raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502)
     log_event(tx, TransactionEvent.SENT, tx.reference, mode=tx.environment)
     return tx
+
+
+# ------------------------------------------------------------------ Carte bancaire (MaishaPay)
+
+
+def _customer(user, country_code):
+    """Identité du payeur demandée par MaishaPay (jamais de donnée de carte)."""
+    from apps.backoffice.models import Visit
+
+    parts = (user.full_name or "").split()
+    first = parts[0] if parts else (user.email.split("@")[0] or "Client")
+    last = " ".join(parts[1:]) if len(parts) > 1 else "MelDrama"
+    visit = Visit.objects.filter(user=user).exclude(city="").order_by("-last_seen").values("city", "country_code").first()
+    country = Country.objects.filter(code=country_code).first() if country_code else None
+    city = (visit or {}).get("city") or (country.name if country else "") or "Non précisée"
+    return {
+        "first_name": first[:60], "last_name": last[:60], "email": user.email,
+        "phone": str(getattr(user, "phone", "") or "")[:20], "city": city[:60], "address": city[:120],
+    }
+
+
+def card_reference(tx) -> str:
+    """Référence marchand envoyée à MaishaPay : identifiant public de la transaction, sans tirets."""
+    return tx.public_id.hex
+
+
+def _create_card_checkout(*, user, plan, country_code, series, client_reference, ip, user_agent, card_provider):
+    provider = (card_provider or "").upper()
+    if provider not in maishapay.CARD_PROVIDERS:
+        raise PaymentError("Choisis le type de ta carte : Visa, Mastercard ou American Express.")
+    amount = maishapay.cents(plan.price_usd)
+    if not amount or amount < 1:
+        raise PaymentError("Cette offre n'a pas de prix en dollars.", 400, "NO_PRICE")
+    country = Country.objects.filter(code=country_code).first() if country_code else None
+
+    tx = Transaction.objects.create(
+        user=user, plan=plan, series=series, method=Transaction.METHOD_CARD, country=country,
+        country_code=country_code, gateway=maishapay.PROVIDER, amount=amount, currency=maishapay.CURRENCY,
+        amount_usd=plan.price_usd, usd_rate=1,
+        client_reference=client_reference[:64], ip_address=ip, user_agent=(user_agent or "")[:255],
+    )
+    log_event(
+        tx, TransactionEvent.CREATED, f"{plan.name} · {plan.price_usd} $ · carte {maishapay.CARD_PROVIDERS[provider]}",
+        series=series.slug if series else "", usd=str(plan.price_usd), card=provider, country=country_code,
+    )
+    callback = f"{settings.MAISHAPAY_CALLBACK_URL.rstrip('/')}/{card_reference(tx)}/"
+    try:
+        data = maishapay.init_card_payment(
+            reference=card_reference(tx), amount_cents=amount, customer=_customer(user, country_code),
+            provider=provider, callback_url=callback, transaction=tx,
+        )
+    except maishapay.MaishaPayError as exc:
+        tx.status = Transaction.STATUS_FAILED
+        tx.failure_reason = str(exc)[:255]
+        tx.save(update_fields=["status", "failure_reason", "updated_at"])
+        log_event(tx, TransactionEvent.PROVIDER_ERROR, str(exc), http_status=exc.status)
+        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 502) from exc
+
+    tx.reference = str(data.get("transactionId") or "")[:64]
+    tx.checkout_url = _safe_url(data.get("paymentPage"))
+    tx.provider_status = str(data.get("transactionStatus") or "")[:30]
+    tx.provider_gateway = f"{maishapay.PROVIDER}:{provider.lower()}"
+    tx.environment = maishapay.key_mode()
+    if str(data.get("transactionStatus") or "").upper() == "FAILED" or not tx.checkout_url:
+        tx.status = Transaction.STATUS_FAILED
+        tx.failure_reason = (str(data.get("transactionDescription") or "")
+                             or "Réponse MaishaPay sans page de paiement")[:255]
+        tx.save()
+        log_event(tx, TransactionEvent.PROVIDER_ERROR, tx.failure_reason)
+        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 502)
+    tx.save()
+    log_event(tx, TransactionEvent.SENT, tx.reference or card_reference(tx), mode=tx.environment, card=provider)
+    return tx
+
+
+def _card_problem(tx, data):
+    """Contrôles avant d'ouvrir l'accès après un paiement par carte. Renvoie le motif de refus, ou ""."""
+    if str(data.get("originatingTransactionId") or "") != card_reference(tx):
+        return "Référence MaishaPay différente de la transaction"
+    if tx.reference and str(data.get("transactionId") or "") not in ("", tx.reference):
+        return f"Identifiant MaishaPay {data.get('transactionId')} différent de {tx.reference}"
+    channel = data.get("paymentChannel") if isinstance(data.get("paymentChannel"), dict) else {}
+    if channel and str(channel.get("channel") or "").upper() not in ("", "CARD"):
+        return f"Canal {channel.get('channel')} au lieu de CARD"
+    order = data.get("order") if isinstance(data.get("order"), dict) else {}
+    cost = order.get("cost") if isinstance(order.get("cost"), dict) else {}
+    currency = str(cost.get("currency") or "").upper()
+    if currency != maishapay.CURRENCY:
+        return f"Devise reçue {currency or '?'} au lieu de USD"
+    paid = maishapay.cents(cost.get("amount"))
+    if paid is None or paid < tx.amount:
+        return f"Montant reçu {cost.get('amount')} $ inférieur au prix {maishapay.dollars(tx.amount)} $"
+    return ""
+
+
+@db_transaction.atomic
+def apply_card_status(tx_id, data, source="api"):
+    """Applique l'état confirmé par l'API MaishaPay. Idempotent : une transaction n'active qu'une période."""
+    tx = Transaction.objects.select_for_update().select_related("plan", "user").get(pk=tx_id)
+    now = timezone.now()
+    old_status = tx.status
+    provider_status = str(data.get("transactionStatus") or "").upper()[:30]
+    tx.last_checked_at = now
+    tx.provider_status = provider_status or tx.provider_status
+    if not tx.reference and data.get("transactionId"):
+        tx.reference = str(data["transactionId"])[:64]
+
+    if tx.is_final:
+        pass
+    elif provider_status == "SUCCESS":
+        problem = _card_problem(tx, data)
+        cost = (data.get("order") or {}).get("cost") or {}
+        tx.amount_received = maishapay.cents(cost.get("amount"))
+        fee = maishapay.cents(cost.get("frais"))
+        if fee is not None and fee >= 0:
+            tx.fees = fee
+        if problem:
+            tx.status = Transaction.STATUS_FAILED
+            tx.failure_reason = problem[:255]
+            event = TransactionEvent.AMOUNT_MISMATCH if "Montant" in problem else TransactionEvent.VERIFICATION_FAILED
+            log_event(tx, event, problem, source=source)
+            logger.error("Transaction carte %s refusée : %s", tx.public_id, problem)
+        else:
+            # Les frais MaishaPay s'ajoutent au prix (payés par le client) : le net est le prix de l'offre.
+            tx.net_amount = tx.amount_received
+            tx.subscription = grant_subscription(tx.user, tx.plan, amount_paid=tx.amount)
+            tx.status = Transaction.STATUS_COMPLETED
+            tx.completed_at = now
+            log_event(
+                tx, TransactionEvent.SUBSCRIPTION_GRANTED,
+                f"Accès jusqu'au {timezone.localtime(tx.subscription.end_at):%d/%m/%Y %H:%M}",
+                subscription_id=tx.subscription.pk, provider_reference=tx.reference,
+            )
+    elif provider_status == "FAILED":
+        tx.status = Transaction.STATUS_FAILED
+        tx.failure_reason = (str(data.get("transactionDescription") or "") or "Paiement par carte refusé")[:255]
+    elif tx.created_at < now - timedelta(minutes=settings.PAYMENT_PENDING_MINUTES):
+        tx.status = Transaction.STATUS_EXPIRED
+        log_event(tx, TransactionEvent.EXPIRED, "Délai de paiement dépassé")
+
+    tx.save()
+    if tx.status != old_status:
+        log_event(tx, TransactionEvent.STATUS_CHANGED, f"{old_status} → {tx.status}", source=source)
+    return tx
+
+
+def confirm_card_with_provider(tx, source="api"):
+    data = maishapay.check_transaction(card_reference(tx), transaction=tx)
+    return apply_card_status(tx.pk, data, source=source)
 
 
 def _safe_url(value):
@@ -287,14 +447,18 @@ def confirm_with_provider(tx, source="api"):
 
 
 def refresh_from_provider(tx, min_interval_seconds=4, source="app"):
-    """Revérifie une transaction ouverte auprès de Monerails (au plus toutes les quelques secondes)."""
-    if tx.is_final or not tx.reference or tx.gateway != PROVIDER:
+    """Revérifie une transaction ouverte auprès du prestataire (au plus toutes les quelques secondes)."""
+    if tx.is_final or tx.gateway not in (PROVIDER, maishapay.PROVIDER):
+        return tx
+    if tx.gateway == PROVIDER and not tx.reference:
         return tx
     if tx.last_checked_at and tx.last_checked_at > timezone.now() - timedelta(seconds=min_interval_seconds):
         return tx
     try:
+        if tx.gateway == maishapay.PROVIDER:
+            return confirm_card_with_provider(tx, source=source)
         return confirm_with_provider(tx, source=source)
-    except monerails.MonerailsError:
+    except (monerails.MonerailsError, maishapay.MaishaPayError):
         Transaction.objects.filter(pk=tx.pk).update(last_checked_at=timezone.now())
         tx.refresh_from_db()
         return tx
