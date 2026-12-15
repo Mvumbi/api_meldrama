@@ -56,6 +56,15 @@ class CheckoutSerializer(serializers.Serializer):
     # Mobile Money (Monerails, par défaut) ou carte bancaire (MaishaPay, en dollars, tous pays).
     method = serializers.ChoiceField(choices=[c for c, _ in Transaction.METHOD_CHOICES], required=False)
     card_provider = serializers.ChoiceField(choices=list(maishapay.CARD_PROVIDERS), required=False)
+    # Nom du titulaire, tel qu'écrit sur la carte (transmis à MaishaPay, jamais de numéro de carte).
+    card_first_name = serializers.RegexField(
+        r"^[^\W\d_](?:[^\W\d_]|[ '’.-]){0,59}$", required=False, allow_blank=True,
+        error_messages={"invalid": "Prénom invalide : lettres, espaces, tirets et apostrophes uniquement."},
+    )
+    card_last_name = serializers.RegexField(
+        r"^[^\W\d_](?:[^\W\d_]|[ '’.-]){0,59}$", required=False, allow_blank=True,
+        error_messages={"invalid": "Nom invalide : lettres, espaces, tirets et apostrophes uniquement."},
+    )
     country = serializers.RegexField(r"^[A-Za-z]{2}$", required=False, allow_blank=True)
     operator = serializers.SlugField(max_length=30, required=False, allow_blank=True)
     phone = serializers.CharField(max_length=24, required=False, allow_blank=True)
@@ -70,8 +79,15 @@ class CheckoutSerializer(serializers.Serializer):
     def validate(self, attrs):
         if attrs.get("method") == Transaction.METHOD_CARD:
             # La carte se saisit sur la page sécurisée MaishaPay : seul le type de carte est requis.
+            errors = {}
             if not attrs.get("card_provider"):
-                raise serializers.ValidationError({"card_provider": "Choisis le type de ta carte."})
+                errors["card_provider"] = "Choisis le type de ta carte."
+            if not (attrs.get("card_first_name") or "").strip():
+                errors["card_first_name"] = "Saisis le prénom écrit sur la carte."
+            if not (attrs.get("card_last_name") or "").strip():
+                errors["card_last_name"] = "Saisis le nom écrit sur la carte."
+            if errors:
+                raise serializers.ValidationError(errors)
             return attrs
         # L'opérateur et le numéro se choisissent sur la page sécurisée Monerails : seul le pays est requis.
         if not attrs.get("country"):

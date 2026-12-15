@@ -83,7 +83,7 @@ def _guard_against_abuse(user):
 
 
 def create_checkout(*, user, plan, country_code="", series=None, client_reference="", ip=None, user_agent="",
-                    method="", card_provider="", **_ignored):
+                    method="", card_provider="", card_holder=("", ""), **_ignored):
     """Crée la transaction et la page de paiement Monerails.
 
     Les anciens champs envoyés par l'app (moyen, opérateur, numéro) sont ignorés : le client choisit
@@ -112,6 +112,7 @@ def create_checkout(*, user, plan, country_code="", series=None, client_referenc
             return _create_card_checkout(
                 user=user, plan=plan, country_code=(country_code or "").upper()[:2], series=series,
                 client_reference=client_reference, ip=ip, user_agent=user_agent, card_provider=card_provider,
+                card_holder=card_holder,
             )
         return _create_checkout(
             user=user, plan=plan, country_code=(country_code or "").upper()[:2], series=series,
@@ -190,13 +191,15 @@ def _create_checkout(*, user, plan, country_code, series, client_reference, ip, 
 # ------------------------------------------------------------------ Carte bancaire (MaishaPay)
 
 
-def _customer(user, country_code):
-    """Identité du payeur demandée par MaishaPay (jamais de donnée de carte)."""
+def _customer(user, country_code, card_holder=("", "")):
+    """Identité du payeur demandée par MaishaPay : nom du titulaire tel qu'écrit sur la carte."""
     from apps.backoffice.models import Visit
 
-    parts = (user.full_name or "").split()
-    first = parts[0] if parts else (user.email.split("@")[0] or "Client")
-    last = " ".join(parts[1:]) if len(parts) > 1 else "MelDrama"
+    first, last = (" ".join(str(v or "").split()) for v in card_holder)
+    if not first or not last:  # anciennes versions de l'app : nom du compte
+        parts = (user.full_name or "").split()
+        first = first or (parts[0] if parts else (user.email.split("@")[0] or "Client"))
+        last = last or (" ".join(parts[1:]) if len(parts) > 1 else first)
     visit = Visit.objects.filter(user=user).exclude(city="").order_by("-last_seen").values("city", "country_code").first()
     country = Country.objects.filter(code=country_code).first() if country_code else None
     city = (visit or {}).get("city") or (country.name if country else "") or "Non précisée"
@@ -211,7 +214,8 @@ def card_reference(tx) -> str:
     return tx.public_id.hex
 
 
-def _create_card_checkout(*, user, plan, country_code, series, client_reference, ip, user_agent, card_provider):
+def _create_card_checkout(*, user, plan, country_code, series, client_reference, ip, user_agent, card_provider,
+                          card_holder=("", "")):
     provider = (card_provider or "").upper()
     if provider not in maishapay.CARD_PROVIDERS:
         raise PaymentError("Choisis le type de ta carte : Visa, Mastercard ou American Express.")
@@ -233,7 +237,7 @@ def _create_card_checkout(*, user, plan, country_code, series, client_reference,
     callback = f"{settings.MAISHAPAY_CALLBACK_URL.rstrip('/')}/{card_reference(tx)}/"
     try:
         data = maishapay.init_card_payment(
-            reference=card_reference(tx), amount_cents=amount, customer=_customer(user, country_code),
+            reference=card_reference(tx), amount_cents=amount, customer=_customer(user, country_code, card_holder),
             provider=provider, callback_url=callback, transaction=tx,
         )
     except maishapay.MaishaPayError as exc:
@@ -320,7 +324,9 @@ def apply_card_status(tx_id, data, source="api"):
             )
     elif provider_status == "FAILED":
         tx.status = Transaction.STATUS_FAILED
-        tx.failure_reason = (str(data.get("transactionDescription") or "") or "Paiement par carte refusé")[:255]
+        # Motif précis de MaishaPay / CyberSource, visible dans le tableau de bord (jamais montré au client).
+        reason = str(data.get("message") or data.get("transactionDescription") or "").strip()
+        tx.failure_reason = (reason or "Paiement par carte refusé")[:255]
     elif tx.created_at < now - timedelta(minutes=settings.PAYMENT_PENDING_MINUTES):
         tx.status = Transaction.STATUS_EXPIRED
         log_event(tx, TransactionEvent.EXPIRED, "Délai de paiement dépassé")

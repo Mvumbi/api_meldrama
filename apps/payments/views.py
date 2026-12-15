@@ -88,6 +88,7 @@ class CheckoutView(APIView):
                 client_reference=data.get("client_reference", ""),
                 method=data.get("method", ""),
                 card_provider=data.get("card_provider", ""),
+                card_holder=(data.get("card_first_name", ""), data.get("card_last_name", "")),
                 ip=client_ip(request),
                 user_agent=request.headers.get("User-Agent", ""),
             )

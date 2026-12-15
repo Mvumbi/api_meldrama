@@ -57,6 +57,7 @@ class CardPaymentTests(APITestCase):
         with mock.patch("apps.payments.maishapay.urllib.request.urlopen", side_effect=fake):
             res = self.client.post(reverse("payment-checkout"), {
                 "plan": "weekly", "method": "card", "card_provider": provider, "country": "FR",
+                "card_first_name": "Awa Marie", "card_last_name": "N'Diaye",
             }, format="json")
         return res, sent
 
@@ -76,7 +77,8 @@ class CardPaymentTests(APITestCase):
             "channel": "CARD", "provider": "VISA",
             "callbackUrl": f"https://api.meldrama.com/api/payments/callback/maishapay/{body['transactionReference']}/",
         })
-        self.assertEqual(body["order"]["customerFirstname"], "Awa")
+        self.assertEqual(body["order"]["customerFirstname"], "Awa Marie")  # nom saisi, celui de la carte
+        self.assertEqual(body["order"]["customerLastname"], "N'Diaye")
         self.assertEqual(body["gatewayMode"], "0")
         tx = Transaction.objects.get()
         self.assertEqual((tx.method, tx.currency, tx.amount, tx.gateway), ("card", "USD", int(self.plan.price_usd * 100), "maishapay"))
@@ -87,8 +89,15 @@ class CardPaymentTests(APITestCase):
         self.assertEqual(call.request_body["secretApiKey"], "***")
         self.assertNotIn("MP-SBSK", json.dumps(call.request_body))
 
-    def test_card_type_required(self):
+    def test_card_type_and_holder_required(self):
         res = self.client.post(reverse("payment-checkout"), {"plan": "weekly", "method": "card"}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(set(res.json()) & {"card_provider", "card_first_name", "card_last_name"},
+                         {"card_provider", "card_first_name", "card_last_name"})
+        res = self.client.post(reverse("payment-checkout"), {
+            "plan": "weekly", "method": "card", "card_provider": "VISA",
+            "card_first_name": "Awa1", "card_last_name": "<script>",
+        }, format="json")
         self.assertEqual(res.status_code, 400)
 
     def callback(self, tx, data):
