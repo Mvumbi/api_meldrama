@@ -23,6 +23,7 @@ WHSEC = "whsec_test_geniuspay"
 GP_KEYS = dict(
     KEYS,
     CARD_PROVIDER="geniuspay",
+    MOBILE_MONEY_PROVIDER="geniuspay",
     GENIUSPAY_API_KEY="pk_live_test_key",
     GENIUSPAY_API_SECRET="sk_live_test_secret",
     GENIUSPAY_WEBHOOK_SECRET=WHSEC,
@@ -146,3 +147,53 @@ class GeniusPayCardTests(APITestCase):
             call_command("sync_payments")
         tx.refresh_from_db()
         self.assertEqual(tx.status, "completed")
+
+
+@override_settings(**GP_KEYS)
+class GeniusPayMobileMoneyTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user("momo@example.com", "Drama-Secret-2026", full_name="Jean Momo")
+        self.client.force_authenticate(self.user)
+        self.plan = Plan.objects.get(code="weekly")
+        self.amount = local_amount(self.plan.price_usd, currency="XOF")
+
+    def checkout(self, country):
+        sent = []
+
+        def fake(req, timeout=None):
+            sent.append(json.loads(req.data.decode()))
+            return gp({"reference": "MTX-MM1", "status": "pending", "environment": "live",
+                       "checkout_url": "https://pay.geniuspay.ci/checkout/MTX-MM1"})
+
+        with mock.patch("apps.payments.geniuspay.urllib.request.urlopen", side_effect=fake):
+            res = self.client.post(reverse("payment-checkout"), {"plan": "weekly", "method": "mobile_money",
+                                                                 "country": country}, format="json")
+        return res, sent
+
+    def test_countries_from_geniuspay(self):
+        data = self.client.get(reverse("payment-countries")).json()
+        self.assertEqual(data["provider"], "geniuspay")
+        self.assertEqual(data["mobile_money_currency"], "XOF")
+        self.assertTrue(data["countries"])
+
+    def test_mobile_money_hosted_page_in_xof(self):
+        code = self.client.get(reverse("payment-countries")).json()["countries"][0]["code"]
+        res, sent = self.checkout(code)
+        self.assertEqual(res.status_code, 201, res.content)
+        body = sent[0]
+        self.assertNotIn("payment_method", body)  # la page GeniusPay propose les opérateurs du pays
+        self.assertEqual((body["currency"], body["amount"], body["country"]), ("XOF", self.amount, code))
+        tx = Transaction.objects.get()
+        self.assertEqual((tx.gateway, tx.method, tx.currency), ("geniuspay", "mobile_money", "XOF"))
+        lookup = {"reference": "MTX-MM1", "status": "completed", "amount": self.amount, "currency": "XOF",
+                  "environment": "live", "external_reference": str(tx.public_id)}
+        with mock.patch("apps.payments.geniuspay.urllib.request.urlopen", return_value=gp(lookup)):
+            res = self.client.get(reverse("payment-status", args=[tx.public_id]))
+        self.assertEqual(res.json()["status"], "completed")
+        self.assertTrue(has_active_subscription(self.user))
+
+    def test_unknown_country_refused(self):
+        res, sent = self.checkout("ZZ")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(sent, [])

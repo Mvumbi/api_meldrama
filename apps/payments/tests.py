@@ -23,6 +23,7 @@ from .models import ProviderCall, Transaction, TransactionEvent, WebhookEvent
 
 SECRET = "whsec_test_secret"
 KEYS = dict(
+    MOBILE_MONEY_PROVIDER="monerails",
     MONERAILS_API_KEY="mr_test_abc123",
     MONERAILS_WEBHOOK_SECRET=SECRET,
     PAYMENT_ASYNC_PROCESSING=False,

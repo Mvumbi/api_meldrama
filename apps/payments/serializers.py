@@ -55,7 +55,7 @@ class CountrySerializer(serializers.ModelSerializer):
 
 class CheckoutSerializer(serializers.Serializer):
     plan = serializers.SlugRelatedField(slug_field="code", queryset=Plan.objects.filter(is_active=True))
-    # Mobile Money (Monerails, par défaut) ou carte bancaire (MaishaPay, en dollars, tous pays).
+    # Mobile Money ou carte bancaire (page sécurisée du prestataire choisi dans le .env).
     method = serializers.ChoiceField(choices=[c for c, _ in Transaction.METHOD_CHOICES], required=False)
     card_provider = serializers.ChoiceField(choices=list(maishapay.CARD_PROVIDERS), required=False)
     # Nom du titulaire, tel qu'écrit sur la carte (transmis à MaishaPay, jamais de numéro de carte).

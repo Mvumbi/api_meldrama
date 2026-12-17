@@ -54,11 +54,28 @@ def log_event(tx, type_, message="", **data):
     TransactionEvent.objects.create(transaction=tx, type=type_, message=message[:255], data=data)
 
 
+def mobile_money_provider_name():
+    """Prestataire du Mobile Money choisi dans le .env (MOBILE_MONEY_PROVIDER) : geniuspay ou monerails."""
+    return PROVIDER if settings.MOBILE_MONEY_PROVIDER == PROVIDER else geniuspay.PROVIDER
+
+
+def mobile_money_configured():
+    return monerails.is_configured() if mobile_money_provider_name() == PROVIDER else geniuspay.is_configured()
+
+
+def mobile_money_currency(country):
+    """Devise débitée en Mobile Money : celle du pays (Monerails) ou fixe (GeniusPay, XOF par défaut)."""
+    if mobile_money_provider_name() == PROVIDER:
+        return country.currency
+    return settings.GENIUSPAY_MOBILE_MONEY_CURRENCY.upper()
+
+
 def payable_countries():
-    """Pays où le paiement est ouvert : Mobile Money actif et devise facturable chez Monerails."""
-    return Country.objects.filter(
-        is_active=True, mobile_money_enabled=True, currency__in=monerails.SUPPORTED_CURRENCIES
-    )
+    """Pays où le Mobile Money est ouvert (avec au moins un opérateur actif pour GeniusPay)."""
+    qs = Country.objects.filter(is_active=True, mobile_money_enabled=True)
+    if mobile_money_provider_name() == PROVIDER:
+        return qs.filter(currency__in=monerails.SUPPORTED_CURRENCIES)
+    return qs.filter(operators__is_active=True).distinct()
 
 
 # ------------------------------------------------------------------ Anti-abus
@@ -90,7 +107,7 @@ def create_checkout(*, user, plan, country_code="", series=None, client_referenc
     son opérateur et saisit son numéro sur la page sécurisée Monerails.
     """
     card = method == Transaction.METHOD_CARD
-    configured = card_configured() if card else monerails.is_configured()
+    configured = card_configured() if card else mobile_money_configured()
     if not configured or not settings.PAYMENT_SUCCESS_URL:
         raise PaymentError("Le paiement n'est pas encore disponible. Réessaie un peu plus tard.", 503, "NOT_CONFIGURED")
 
@@ -108,10 +125,13 @@ def create_checkout(*, user, plan, country_code="", series=None, client_referenc
         raise PaymentError("Un paiement est déjà en cours de création.", 429, "IN_PROGRESS")
     try:
         _guard_against_abuse(user)
-        if card and card_provider_name() == geniuspay.PROVIDER:
-            return _create_geniuspay_card_checkout(
+        uses_geniuspay = (card and card_provider_name() == geniuspay.PROVIDER) or (
+            not card and mobile_money_provider_name() == geniuspay.PROVIDER)
+        if uses_geniuspay:
+            return _create_geniuspay_checkout(
                 user=user, plan=plan, country_code=(country_code or "").upper()[:2], series=series,
                 client_reference=client_reference, ip=ip, user_agent=user_agent,
+                method=Transaction.METHOD_CARD if card else Transaction.METHOD_MOBILE_MONEY,
             )
         if card:
             return _create_card_checkout(
@@ -215,7 +235,7 @@ def card_charge(plan, pricing=None):
     return local_amount(plan.price_usd, pricing or PricingSettings.load(), currency), currency
 
 
-# ------------------------------------------------------------------ Carte bancaire (GeniusPay)
+# ------------------------------------------------------------------ GeniusPay (carte bancaire et Mobile Money)
 
 # Statuts GeniusPay -> statuts MelDrama
 GENIUSPAY_STATUS = {
@@ -235,33 +255,53 @@ GENIUSPAY_STATUS = {
 GENIUSPAY_OPEN = ("", "pending", "initiated", "processing")
 
 
-def _create_geniuspay_card_checkout(*, user, plan, country_code, series, client_reference, ip, user_agent):
+def _create_geniuspay_checkout(*, user, plan, country_code, series, client_reference, ip, user_agent, method):
+    """Page de paiement sécurisée GeniusPay.
+
+    - Carte : le client saisit sa carte (numéro, date, code, titulaire) sur la page GeniusPay.
+    - Mobile Money : la page GeniusPay propose les opérateurs du pays choisi ; le client saisit son
+      numéro et valide sur son téléphone. MelDrama ne voit jamais le code secret.
+    """
+    card = method == Transaction.METHOD_CARD
     pricing = PricingSettings.load()
-    amount, currency = card_charge(plan, pricing)
-    country = Country.objects.filter(code=country_code).first() if country_code else None
+    if card:
+        amount, currency = card_charge(plan, pricing)
+        country = Country.objects.filter(code=country_code).first() if country_code else None
+    else:
+        country = payable_countries().filter(code=country_code).first() if country_code else None
+        if country is None:
+            raise PaymentError("Choisis ton pays : le paiement Mobile Money n'est pas encore ouvert pour ce pays.")
+        currency = mobile_money_currency(country)
+        amount = local_amount(plan.price_usd, pricing, currency)
+    label = "carte" if card else f"Mobile Money {country.name}"
     tx = Transaction.objects.create(
-        user=user, plan=plan, series=series, method=Transaction.METHOD_CARD, country=country,
-        country_code=country_code, gateway=geniuspay.PROVIDER, amount=amount, currency=currency,
-        amount_usd=plan.price_usd, usd_rate=rate_for(currency, pricing),
+        user=user, plan=plan, series=series, method=method, country=country,
+        country_code=country.code if country else country_code, gateway=geniuspay.PROVIDER,
+        amount=amount, currency=currency, amount_usd=plan.price_usd, usd_rate=rate_for(currency, pricing),
         client_reference=client_reference[:64], ip_address=ip, user_agent=(user_agent or "")[:255],
     )
     log_event(
-        tx, TransactionEvent.CREATED, f"{plan.name} · {plan.price_usd} $ → {amount} {currency} · carte (GeniusPay)",
-        series=series.slug if series else "", usd=str(plan.price_usd), country=country_code,
+        tx, TransactionEvent.CREATED, f"{plan.name} · {plan.price_usd} $ → {amount} {currency} · {label} (GeniusPay)",
+        series=series.slug if series else "", usd=str(plan.price_usd), country=tx.country_code,
     )
     body = {
         "amount": amount,
         "currency": currency,
         "description": f"MelDrama — abonnement {plan.name} ({plan.price_usd} $)"[:500],
         "external_reference": str(tx.public_id),
-        "payment_method": settings.GENIUSPAY_CARD_PAYMENT_METHOD,
         "customer": {"name": (user.full_name or user.email)[:100], "email": user.email},
         "metadata": {
-            "transaction_id": str(tx.public_id), "user_id": str(user.pk), "plan": plan.code, "method": "card",
+            "transaction_id": str(tx.public_id), "user_id": str(user.pk), "plan": plan.code, "method": method,
             "price_usd": str(plan.price_usd), "series": series.slug if series else "",
         },
         "success_url": settings.PAYMENT_SUCCESS_URL,
     }
+    if card:
+        body["payment_method"] = settings.GENIUSPAY_CARD_PAYMENT_METHOD
+    if country is not None:
+        # Page GeniusPay pré-réglée sur le pays : seuls ses opérateurs Mobile Money sont proposés.
+        body["country"] = country.code
+        body["customer"]["country"] = country.code
     if settings.PAYMENT_ERROR_URL:
         body["error_url"] = settings.PAYMENT_ERROR_URL
     try:
@@ -271,12 +311,12 @@ def _create_geniuspay_card_checkout(*, user, plan, country_code, series, client_
         tx.failure_reason = str(exc)[:255]
         tx.save(update_fields=["status", "failure_reason", "updated_at"])
         log_event(tx, TransactionEvent.PROVIDER_ERROR, str(exc), http_status=exc.status, code=exc.code)
-        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 502) from exc
+        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502) from exc
 
     tx.reference = str(data.get("reference") or "")[:64]
     tx.checkout_url = _safe_url(data.get("checkout_url")) or _safe_url(data.get("payment_url"))
     tx.provider_status = str(data.get("status") or "").lower()[:30]
-    tx.provider_gateway = str(data.get("gateway") or "card")[:30]
+    tx.provider_gateway = str(data.get("gateway") or ("card" if card else "mobile_money"))[:30]
     tx.environment = str(data.get("environment") or geniuspay.key_environment())[:10]
     _store_geniuspay_amounts(tx, data)
     if not tx.checkout_url or not tx.reference:
@@ -284,7 +324,7 @@ def _create_geniuspay_card_checkout(*, user, plan, country_code, series, client_
         tx.failure_reason = "Réponse GeniusPay sans page de paiement"
         tx.save()
         log_event(tx, TransactionEvent.PROVIDER_ERROR, tx.failure_reason)
-        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 502)
+        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502)
     tx.save()
     log_event(tx, TransactionEvent.SENT, tx.reference, gateway=tx.provider_gateway, mode=tx.environment,
               replay=bool(data.get("idempotent_replay")))

@@ -217,6 +217,11 @@ MONERAILS_API_KEY = env("MONERAILS_API_KEY", default="")
 MONERAILS_WEBHOOK_SECRET = env("MONERAILS_WEBHOOK_SECRET", default="")
 MONERAILS_TIMEOUT = env.int("MONERAILS_TIMEOUT", default=20)
 
+# Prestataire du Mobile Money : "geniuspay" (par défaut) ou "monerails"
+MOBILE_MONEY_PROVIDER = env("MOBILE_MONEY_PROVIDER", default="geniuspay").strip().lower()
+# Devise débitée en Mobile Money via GeniusPay (GeniusPay convertit lui-même les autres devises).
+GENIUSPAY_MOBILE_MONEY_CURRENCY = env("GENIUSPAY_MOBILE_MONEY_CURRENCY", default="XOF")
+
 # Prestataire du paiement par carte : "geniuspay" (par défaut) ou "maishapay"
 CARD_PROVIDER = env("CARD_PROVIDER", default="geniuspay").strip().lower()
 

@@ -35,6 +35,7 @@ from .services import (
     card_provider_name,
     geniuspay_find_transaction,
     log_event,
+    mobile_money_provider_name,
     process_geniuspay_webhook,
     find_transaction,
     payable_countries,
@@ -44,7 +45,7 @@ from .services import (
 )
 
 logger = logging.getLogger("apps.payments")
-COUNTRIES_CACHE_KEY = "payments:countries:v4"
+COUNTRIES_CACHE_KEY = "payments:countries:v5"
 
 
 def _payload(tx, user):
@@ -75,11 +76,16 @@ class CountriesView(APIView):
     def get(self, request):
         data = cache.get(COUNTRIES_CACHE_KEY)
         if data is None:
-            # Seulement les pays où Monerails peut encaisser dans une devise facturée (XAF, XOF, CDF).
+            # Pays où le Mobile Money est ouvert chez le prestataire choisi (GeniusPay ou Monerails).
             countries = payable_countries().prefetch_related("operators")
+            provider = mobile_money_provider_name()
             data = {
                 "countries": CountrySerializer(countries, many=True, context={"request": request}).data,
-                "provider": "monerails",
+                "provider": provider,
+                # Devise réellement débitée en Mobile Money : fixe avec GeniusPay, celle du pays avec Monerails.
+                "mobile_money_currency": (
+                    None if provider == "monerails" else settings.GENIUSPAY_MOBILE_MONEY_CURRENCY.upper()
+                ),
                 # Carte bancaire : tous les pays, page sécurisée du prestataire carte (GeniusPay ou MaishaPay).
                 **_card_options(),
             }
