@@ -1,6 +1,12 @@
+import logging
+from datetime import timedelta
+
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
+from django.core.cache import cache
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import generics, permissions, status
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
@@ -8,11 +14,17 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
-from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from . import lockout
-from .emails import send_password_changed_notice, send_password_reset_code
+from .antibot import HONEYPOT_FIELD, RegisterIPThrottle, ResendIPThrottle, honeypot_filled
+from .emails import (
+    send_account_exists_notice,
+    send_password_changed_notice,
+    send_password_reset_code,
+    send_verification_code,
+)
 from .models import PasswordResetCode
 from .serializers import (
     ChangePasswordSerializer,
@@ -22,9 +34,14 @@ from .serializers import (
     PasswordResetRequestSerializer,
     PasswordResetVerifySerializer,
     RegisterSerializer,
+    ResendCodeSerializer,
     UserSerializer,
+    VerifyEmailSerializer,
+    EmailNotVerified,
     tokens_for,
 )
+
+logger = logging.getLogger("apps.accounts")
 
 User = get_user_model()
 
@@ -32,6 +49,8 @@ INVALID_CODE_MESSAGE = "Code invalide ou expiré."
 RESET_REQUEST_MESSAGE = (
     "Si un compte existe avec cette adresse, un code de réinitialisation vient d'y être envoyé."
 )
+VERIFY_SENT_MESSAGE = "Un code de confirmation vient d'être envoyé à ton adresse email."
+RESEND_COOLDOWN_SECONDS = 60
 
 
 def logout_everywhere(user):
@@ -45,7 +64,36 @@ class AuthThrottleMixin:
     throttle_scope = "auth"
 
 
-class RegisterView(AuthThrottleMixin, generics.GenericAPIView):
+def _verification_pending(email):
+    """Réponse unique après une inscription : identique que l'adresse soit libre ou déjà inscrite."""
+    return Response(
+        {"verification_required": True, "email": email, "detail": VERIFY_SENT_MESSAGE},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+def _cooldown(kind, email, seconds=RESEND_COOLDOWN_SECONDS):
+    """Vrai si un envoi du même type vient déjà d'avoir lieu pour cette adresse (anti-spam d'emails)."""
+    return not cache.add(f"accounts:{kind}:{lockout._key('mail', email)}", 1, timeout=seconds)
+
+
+def _send_verification(user):
+    if _cooldown("verify", user.email):
+        return
+    _, raw_code = PasswordResetCode.issue_for(user, PasswordResetCode.PURPOSE_VERIFY)
+    send_verification_code(user, raw_code)
+
+
+class RegisterThrottleMixin:
+    throttle_classes = [ScopedRateThrottle, RegisterIPThrottle]
+    throttle_scope = "auth"
+
+
+class RegisterView(RegisterThrottleMixin, generics.GenericAPIView):
+    """Inscription. Avec la confirmation par email (production) : un code est envoyé, aucun jeton
+    n'est délivré tant que l'adresse n'est pas confirmée, et la réponse ne révèle jamais si
+    l'adresse était déjà inscrite."""
+
     serializer_class = RegisterSerializer
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
@@ -53,11 +101,81 @@ class RegisterView(AuthThrottleMixin, generics.GenericAPIView):
     def post(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
-        return Response(
-            {**tokens_for(user), "user": UserSerializer(user).data},
-            status=status.HTTP_201_CREATED,
-        )
+        data = serializer.validated_data
+        email = data["email"]
+
+        if honeypot_filled(request.data):
+            # Robot : même réponse qu'un humain, mais rien n'est créé ni envoyé.
+            logger.warning("Inscription robot ignorée (champ piège « %s » rempli)", HONEYPOT_FIELD)
+            if settings.EMAIL_VERIFICATION_REQUIRED:
+                return _verification_pending(email)
+            return Response({"detail": "Inscription impossible."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not settings.EMAIL_VERIFICATION_REQUIRED:
+            user = serializer.save()
+            User.objects.filter(pk=user.pk).update(last_login=timezone.now())
+            return Response({**tokens_for(user), "user": UserSerializer(user).data}, status=status.HTTP_201_CREATED)
+
+        existing = User.objects.filter(email__iexact=email).first()
+        if existing and (existing.email_verified_at or existing.is_staff or existing.is_superuser):
+            # Adresse déjà confirmée : on prévient son titulaire, sans rien dire à l'auteur de la demande.
+            if not _cooldown("exists", email, seconds=3600):
+                send_account_exists_notice(existing)
+            return _verification_pending(email)
+        with transaction.atomic():
+            if existing:
+                # Inscription jamais confirmée : on la reprend (nouveau mot de passe, nouveau code).
+                user = existing
+                user.full_name = data.get("full_name", "") or user.full_name
+                user.set_password(data["password"])
+                user.save(update_fields=["full_name", "password"])
+            else:
+                user = serializer.save()
+        _send_verification(user)
+        return _verification_pending(email)
+
+
+class VerifyEmailView(AuthThrottleMixin, generics.GenericAPIView):
+    """Confirme l'adresse avec le code reçu, puis connecte l'utilisateur (jetons + profil)."""
+
+    serializer_class = VerifyEmailSerializer
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        email = serializer.validated_data["email"]
+        user = User.objects.filter(email__iexact=email, is_active=True, email_verified_at__isnull=True).first()
+        code = (PasswordResetCode.objects.filter(user=user, purpose=PasswordResetCode.PURPOSE_VERIFY, used_at__isnull=True).first()
+                if user else None)
+        if not code or not code.check_code(serializer.validated_data["code"]):
+            return Response({"detail": INVALID_CODE_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
+        now = timezone.now()
+        with transaction.atomic():
+            code.mark_used()
+            User.objects.filter(pk=user.pk).update(email_verified_at=now, last_login=now)
+        user.refresh_from_db()
+        return Response({**tokens_for(user), "user": UserSerializer(user).data})
+
+
+class ResendVerificationView(generics.GenericAPIView):
+    """Renvoie un code de confirmation. Réponse toujours identique (n'indique pas si l'adresse existe)."""
+
+    serializer_class = ResendCodeSerializer
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [ResendIPThrottle]
+
+    def post(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = User.objects.filter(
+            email__iexact=serializer.validated_data["email"], is_active=True, email_verified_at__isnull=True,
+        ).first()
+        if user and settings.EMAIL_VERIFICATION_REQUIRED:
+            _send_verification(user)
+        return Response({"detail": "Si une inscription attend une confirmation pour cette adresse, un nouveau code vient d'y être envoyé."})
 
 
 def _locked_response(seconds):
@@ -84,6 +202,15 @@ class LoginView(AuthThrottleMixin, TokenObtainPairView):
             return _locked_response(remaining)
         try:
             response = super().post(request, *args, **kwargs)
+        except EmailNotVerified as exc:
+            # Mot de passe correct, adresse jamais confirmée : on renvoie un code, sans jeton.
+            lockout.reset(email)
+            _send_verification(exc.user)
+            return Response(
+                {"code": "EMAIL_NOT_VERIFIED", "verification_required": True, "email": exc.user.email,
+                 "detail": "Confirme d'abord ton adresse email : un code vient de t'être envoyé."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         except AuthenticationFailed:
             locked_for = lockout.register_failure(email)
             if locked_for:
@@ -94,7 +221,19 @@ class LoginView(AuthThrottleMixin, TokenObtainPairView):
 
 
 class RefreshView(AuthThrottleMixin, TokenRefreshView):
-    pass
+    """Renouvelle les jetons et met à jour la « dernière connexion » (au plus une fois par heure)."""
+
+    def post(self, request, *args, **kwargs):
+        response = super().post(request, *args, **kwargs)
+        if response.status_code == 200 and response.data.get("access"):
+            try:
+                user_id = AccessToken(response.data["access"]).get("user_id")
+            except TokenError:
+                user_id = None
+            if user_id:
+                limit = timezone.now() - timedelta(hours=1)
+                User.objects.filter(pk=user_id).exclude(last_login__gte=limit).update(last_login=timezone.now())
+        return response
 
 
 class LogoutView(generics.GenericAPIView):
@@ -156,7 +295,7 @@ class PasswordResetRequestView(generics.GenericAPIView):
         serializer.is_valid(raise_exception=True)
         user = User.objects.filter(email__iexact=serializer.validated_data["email"], is_active=True).first()
         if user:
-            _, raw_code = PasswordResetCode.issue_for(user)
+            _, raw_code = PasswordResetCode.issue_for(user, PasswordResetCode.PURPOSE_RESET)
             send_password_reset_code(user, raw_code)
         return Response({"detail": RESET_REQUEST_MESSAGE})
 
@@ -165,7 +304,7 @@ def _find_usable_code(email):
     user = User.objects.filter(email__iexact=email, is_active=True).first()
     if not user:
         return None, None
-    code = PasswordResetCode.objects.filter(user=user, used_at__isnull=True).first()
+    code = PasswordResetCode.objects.filter(user=user, purpose=PasswordResetCode.PURPOSE_RESET, used_at__isnull=True).first()
     return user, code
 
 

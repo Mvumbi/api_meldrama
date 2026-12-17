@@ -159,3 +159,38 @@ class CardPaymentTests(APITestCase):
     def test_sandbox_key_refused_in_production(self):
         res, _ = self.start()
         self.assertEqual(res.status_code, 502)
+
+
+    def test_late_success_after_expiry_grants_access(self):
+        from datetime import timedelta
+
+        from django.core.management import call_command
+        from django.utils import timezone
+
+        self.start()
+        tx = Transaction.objects.get()
+        Transaction.objects.filter(pk=tx.pk).update(created_at=timezone.now() - timedelta(hours=2))
+        # MaishaPay encore « PENDING » après le délai : la transaction expire.
+        with mock.patch("apps.payments.maishapay.urllib.request.urlopen", return_value=FakeResponse(lookup(tx, status="PENDING"))):
+            call_command("sync_payments")
+        tx.refresh_from_db()
+        self.assertEqual(tx.status, "expired")
+        self.assertFalse(has_active_subscription(self.user))
+        # Plus tard, MaishaPay confirme le paiement : l'accès est ouvert quand même, une seule fois.
+        Transaction.objects.filter(pk=tx.pk).update(last_checked_at=None)
+        with mock.patch("apps.payments.maishapay.urllib.request.urlopen", return_value=FakeResponse(lookup(tx))):
+            call_command("sync_payments")
+            Transaction.objects.filter(pk=tx.pk).update(last_checked_at=None)
+            call_command("sync_payments")
+        tx.refresh_from_db()
+        self.assertEqual(tx.status, "completed")
+        self.assertEqual(self.user.subscriptions.count(), 1)
+
+    def test_failed_card_is_never_reopened(self):
+        self.start()
+        tx = Transaction.objects.get()
+        self.callback(tx, lookup(tx, status="FAILED"))
+        self.callback(tx, lookup(tx))  # un faux « SUCCESS » après un échec n'ouvre rien
+        tx.refresh_from_db()
+        self.assertEqual(tx.status, "failed")
+        self.assertFalse(has_active_subscription(self.user))

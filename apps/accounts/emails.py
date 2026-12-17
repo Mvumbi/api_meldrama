@@ -41,3 +41,32 @@ def send_password_changed_notice(user):
         f"L'équipe MelDrama"
     )
     return _send("Ton mot de passe MelDrama a été modifié", message, user.email)
+
+
+def send_verification_code(user, code):
+    minutes = settings.EMAIL_VERIFICATION_CODE_TTL_MINUTES
+    name = user.full_name or "cher utilisateur"
+    message = (
+        f"Bonjour {name},\n\n"
+        f"Bienvenue sur MelDrama ! Voici ton code pour confirmer ton adresse email :\n\n"
+        f"    {code}\n\n"
+        f"Ce code est valable {minutes} minutes.\n"
+        f"Si tu n'as pas créé de compte MelDrama, ignore simplement cet email : "
+        f"sans confirmation, le compte sera supprimé automatiquement.\n\n"
+        f"L'équipe MelDrama"
+    )
+    return _send("Ton code de confirmation MelDrama", message, user.email)
+
+
+def send_account_exists_notice(user):
+    """Quelqu'un tente de s'inscrire avec une adresse déjà confirmée : on prévient le titulaire."""
+    name = user.full_name or "cher utilisateur"
+    message = (
+        f"Bonjour {name},\n\n"
+        f"Quelqu'un vient d'essayer de créer un compte MelDrama avec ton adresse email. "
+        f"Tu as déjà un compte : connecte-toi simplement, ou utilise « Mot de passe oublié » "
+        f"si tu ne te souviens plus de ton mot de passe.\n\n"
+        f"Si ce n'était pas toi, tu n'as rien à faire : ton compte n'a pas été modifié.\n\n"
+        f"L'équipe MelDrama"
+    )
+    return _send("Tu as déjà un compte MelDrama", message, user.email)

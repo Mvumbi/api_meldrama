@@ -296,9 +296,14 @@ def apply_card_status(tx_id, data, source="api"):
     if not tx.reference and data.get("transactionId"):
         tx.reference = str(data["transactionId"])[:64]
 
-    if tx.is_final:
+    # Un paiement carte « expiré » chez nous peut encore être confirmé par MaishaPay plus tard
+    # (retour du client perdu, panne de leur callback…) : le client a été débité, il doit avoir son accès.
+    late_success = tx.status == Transaction.STATUS_EXPIRED and provider_status == "SUCCESS"
+    if tx.is_final and not late_success:
         pass
     elif provider_status == "SUCCESS":
+        if late_success:
+            log_event(tx, TransactionEvent.STATUS_CHANGED, "Paiement confirmé par MaishaPay après expiration", source=source)
         problem = _card_problem(tx, data)
         cost = (data.get("order") or {}).get("cost") or {}
         tx.amount_received = maishapay.cents(cost.get("amount"))
@@ -454,7 +459,9 @@ def confirm_with_provider(tx, source="api"):
 
 def refresh_from_provider(tx, min_interval_seconds=4, source="app"):
     """Revérifie une transaction ouverte auprès du prestataire (au plus toutes les quelques secondes)."""
-    if tx.is_final or tx.gateway not in (PROVIDER, maishapay.PROVIDER):
+    if tx.gateway not in (PROVIDER, maishapay.PROVIDER):
+        return tx
+    if tx.is_final and not _late_card_candidate(tx):
         return tx
     if tx.gateway == PROVIDER and not tx.reference:
         return tx
@@ -468,6 +475,32 @@ def refresh_from_provider(tx, min_interval_seconds=4, source="app"):
         Transaction.objects.filter(pk=tx.pk).update(last_checked_at=timezone.now())
         tx.refresh_from_db()
         return tx
+
+
+LATE_CARD_DAYS = 3
+
+
+def _late_card_candidate(tx):
+    """Paiement carte expiré récemment alors que MaishaPay n'avait pas encore de statut final."""
+    return (
+        tx.gateway == maishapay.PROVIDER and tx.status == Transaction.STATUS_EXPIRED
+        and tx.provider_status in ("", "PENDING")
+        and tx.created_at >= timezone.now() - timedelta(days=LATE_CARD_DAYS)
+    )
+
+
+def recheck_late_card_payments(limit=100):
+    """Revérifie les paiements carte expirés des 3 derniers jours encore « PENDING » chez MaishaPay."""
+    since = timezone.now() - timedelta(days=LATE_CARD_DAYS)
+    candidates = Transaction.objects.filter(
+        gateway=maishapay.PROVIDER, status=Transaction.STATUS_EXPIRED, provider_status__in=["", "PENDING"],
+        created_at__gte=since,
+    ).order_by("created_at")[:limit]
+    recovered = 0
+    for tx in candidates:
+        tx = refresh_from_provider(tx, min_interval_seconds=240, source="sync")
+        recovered += tx.status == Transaction.STATUS_COMPLETED
+    return recovered
 
 
 def expire_stale():

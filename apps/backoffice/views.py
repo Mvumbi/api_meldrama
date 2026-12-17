@@ -354,6 +354,8 @@ class UserListView(AdminAPIView):
             qs = qs.filter(purchases__gt=0)
         elif flt == "never_bought":
             qs = qs.filter(purchases=0)
+        elif flt == "unverified":
+            qs = qs.filter(email_verified_at__isnull=True)
         country = (request.query_params.get("country") or "").upper()
         if len(country) == 2 and country.isalpha():
             qs = qs.filter(last_country=country)
@@ -375,6 +377,7 @@ def _user_row(u):
     return {
         "id": u.pk, "email": u.email, "full_name": u.full_name, "phone": stats.mask_phone(u.phone),
         "date_joined": _iso(u.date_joined), "last_login": _iso(u.last_login), "is_active": u.is_active,
+        "email_verified": u.email_verified_at is not None,
         "is_subscribed": getattr(u, "is_subscribed", False), "purchases": getattr(u, "purchases", 0),
         "country_code": getattr(u, "last_country", "") or "", "city": getattr(u, "last_city", "") or "",
         "device_type": getattr(u, "last_device", "") or "",
@@ -572,7 +575,8 @@ class StaffListView(AdminAPIView):
                     validate_password(password, user=candidate)
                 except DjangoValidationError as exc:
                     return Response({"password": list(exc.messages)}, status=400)
-                user = User.objects.create_user(email=email, password=password, full_name=full_name)
+                user = User.objects.create_user(email=email, password=password, full_name=full_name,
+                                                email_verified_at=timezone.now())  # créé par un administrateur
             member = StaffMember.objects.create(user=user, role=role, created_by=request.user)
         log_action(request, "staff.add", user, {"role": role.name, "new_account": created})
         data = _member_dict(user, member)

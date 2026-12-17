@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
@@ -34,14 +35,29 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 class RegisterSerializer(serializers.Serializer):
-    email = serializers.EmailField()
+    email = serializers.EmailField(max_length=254)
     full_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
-    password = serializers.CharField(write_only=True, trim_whitespace=False)
+    password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=128)
+    # Champ piège : invisible pour un humain, rempli par les robots (voir antibot.py).
+    website = serializers.CharField(required=False, allow_blank=True, max_length=200)
 
     def validate_email(self, value):
+        from .antibot import disposable_email
+
         value = value.strip().lower()
-        if User.objects.filter(email__iexact=value).exists():
+        if disposable_email(value):
+            raise serializers.ValidationError(
+                "Utilise ton adresse email habituelle : les adresses temporaires ne sont pas acceptées."
+            )
+        # Avec la confirmation par email, on ne révèle jamais si une adresse est déjà inscrite.
+        if not settings.EMAIL_VERIFICATION_REQUIRED and User.objects.filter(email__iexact=value).exists():
             raise serializers.ValidationError("Un compte existe déjà avec cette adresse email.")
+        return value
+
+    def validate_full_name(self, value):
+        value = " ".join(value.split())
+        if any(c in value for c in "<>{}[]\\/@:;=`$"):
+            raise serializers.ValidationError("Nom invalide.")
         return value
 
     def validate(self, attrs):
@@ -57,6 +73,14 @@ class RegisterSerializer(serializers.Serializer):
         )
 
 
+class EmailNotVerified(Exception):
+    """Mot de passe correct mais adresse jamais confirmée : aucun jeton n'est délivré."""
+
+    def __init__(self, user):
+        super().__init__("Adresse email non confirmée")
+        self.user = user
+
+
 class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
     """Connexion par email + mot de passe. Retourne aussi le profil."""
 
@@ -66,9 +90,29 @@ class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
 
     def validate(self, attrs):
         attrs[self.username_field] = attrs.get(self.username_field, "").strip().lower()
+        previous_login = User.objects.filter(email__iexact=attrs[self.username_field]).values_list("last_login", flat=True).first()
         data = super().validate(attrs)
+        if settings.EMAIL_VERIFICATION_REQUIRED and self.user.email_verified_at is None:
+            # Pas de jetons : on annule la « connexion » enregistrée par SimpleJWT.
+            User.objects.filter(pk=self.user.pk).update(last_login=previous_login)
+            raise EmailNotVerified(self.user)
         data["user"] = UserSerializer(self.user).data
         return data
+
+
+class VerifyEmailSerializer(serializers.Serializer):
+    email = serializers.EmailField(max_length=254)
+    code = serializers.RegexField(r"^\d{6}$", error_messages={"invalid": "Le code doit contenir 6 chiffres."})
+
+    def validate_email(self, value):
+        return value.strip().lower()
+
+
+class ResendCodeSerializer(serializers.Serializer):
+    email = serializers.EmailField(max_length=254)
+
+    def validate_email(self, value):
+        return value.strip().lower()
 
 
 class LogoutSerializer(serializers.Serializer):

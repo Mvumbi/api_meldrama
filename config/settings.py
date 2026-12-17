@@ -56,9 +56,11 @@ WEB_PROXY_SECRET = env("WEB_PROXY_SECRET", default="")
 
 # IP réelle des visiteurs du site (avant toute lecture d'IP).
 MIDDLEWARE.insert(0, "config.web_proxy.TrustedWebProxyMiddleware")
+# Bouclier anti-scan, juste après la lecture de l'IP réelle.
+MIDDLEWARE.insert(1, "config.shield.ScannerShieldMiddleware")
 if DEBUG or CORS_ALLOWED_ORIGINS:
     # Local (Flutter Web, Nuxt) + origines de production listées. Jamais « * ».
-    MIDDLEWARE.insert(1, "config.dev_cors.DevLocalCorsMiddleware")
+    MIDDLEWARE.insert(2, "config.dev_cors.DevLocalCorsMiddleware")
 
 ROOT_URLCONF = "config.urls"
 
@@ -115,6 +117,9 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "auth": "10/min",
         "password_reset": "5/hour",
+        # Inscriptions par adresse IP (anti-robots) et renvoi du code de confirmation
+        "register": env("RATE_REGISTER", default="5/hour"),
+        "verify_resend": env("RATE_VERIFY_RESEND", default="6/hour"),
         # Vues d'épisodes : envoi limité par IP (anti-gonflage)
         "episode_view": env("RATE_EPISODE_VIEW", default="120/hour"),
         # Paiements : limites anti-abus (par compte et par adresse IP)
@@ -156,6 +161,24 @@ DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="MelDrama <no-reply@meldr
 # ---------------------------------------------------------------- MelDrama
 PASSWORD_RESET_CODE_TTL_MINUTES = env.int("PASSWORD_RESET_CODE_TTL_MINUTES", default=15)
 PASSWORD_RESET_MAX_ATTEMPTS = env.int("PASSWORD_RESET_MAX_ATTEMPTS", default=5)
+
+# Inscription : confirmation de l'adresse par un code à 6 chiffres envoyé par email (anti-robots).
+# Activée d'office dès que l'envoi d'emails est configuré (EMAIL_BACKEND autre que « console »).
+EMAIL_VERIFICATION_REQUIRED = env.bool("EMAIL_VERIFICATION_REQUIRED", default="console" not in EMAIL_BACKEND)
+EMAIL_VERIFICATION_CODE_TTL_MINUTES = env.int("EMAIL_VERIFICATION_CODE_TTL_MINUTES", default=30)
+# Comptes jamais confirmés supprimés après ce délai (commande purge_unverified_accounts, cron).
+UNVERIFIED_ACCOUNT_TTL_HOURS = env.int("UNVERIFIED_ACCOUNT_TTL_HOURS", default=48)
+# Domaines d'emails jetables refusés en plus de la liste intégrée (séparés par des virgules).
+BLOCKED_EMAIL_DOMAINS = env.list("BLOCKED_EMAIL_DOMAINS", default=[])
+
+# Bouclier anti-scan : adresses typiques des robots (/.env, /wp-admin, /.git…) → 404 ;
+# une IP qui insiste est bloquée un moment sur toute l'API.
+SHIELD_ENABLED = env.bool("SHIELD_ENABLED", default=True)
+SHIELD_MAX_STRIKES = env.int("SHIELD_MAX_STRIKES", default=5)
+SHIELD_WINDOW_SECONDS = env.int("SHIELD_WINDOW_SECONDS", default=600)
+SHIELD_BAN_SECONDS = env.int("SHIELD_BAN_SECONDS", default=3600)
+# Adresse de l'admin Django : à remplacer en production par un chemin secret (ex. « gestion-x7k2p/ »).
+DJANGO_ADMIN_PATH = env("DJANGO_ADMIN_PATH", default="admin/").strip("/") + "/"
 # Blocage du compte après trop d'échecs de connexion
 LOGIN_MAX_FAILURES = env.int("LOGIN_MAX_FAILURES", default=5)
 LOGIN_LOCK_MINUTES = env.int("LOGIN_LOCK_MINUTES", default=15)
@@ -216,6 +239,13 @@ if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
+    # En-têtes de sécurité : HTTPS imposé au navigateur, pas d'intégration dans une autre page.
+    SECURE_HSTS_SECONDS = env.int("SECURE_HSTS_SECONDS", default=31536000)
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = "same-origin"
+    X_FRAME_OPTIONS = "DENY"
+    # Pas d'interface « navigable » de DRF en production : uniquement du JSON (rien à explorer).
+    REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"] = ["rest_framework.renderers.JSONRenderer"]
 
 LOGGING = {
     "version": 1,

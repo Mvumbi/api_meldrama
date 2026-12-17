@@ -27,6 +27,10 @@ class UserManager(BaseUserManager):
     def create_superuser(self, email, password=None, **extra_fields):
         extra_fields.setdefault("is_staff", True)
         extra_fields.setdefault("is_superuser", True)
+        # Créé sur le serveur par l'administrateur : adresse considérée comme confirmée.
+        from django.utils import timezone
+
+        extra_fields.setdefault("email_verified_at", timezone.now())
         if not extra_fields.get("is_staff") or not extra_fields.get("is_superuser"):
             raise ValueError("Un super-utilisateur doit avoir is_staff=True et is_superuser=True.")
         return self._create_user(email, password, **extra_fields)

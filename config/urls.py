@@ -10,7 +10,8 @@ admin.site.site_title = "MelDrama"
 admin.site.index_title = "Gestion de la plateforme"
 
 urlpatterns = [
-    path("admin/", admin.site.urls),
+    # Admin Django : chemin secret en production (DJANGO_ADMIN_PATH).
+    path(settings.DJANGO_ADMIN_PATH, admin.site.urls),
     path("api/auth/", include("apps.accounts.urls")),
     path("api/catalog/", include("apps.catalog.urls")),
     path("api/subscriptions/", include("apps.subscriptions.urls")),

@@ -210,7 +210,7 @@ class MaishaPayCallbackView(APIView):
             tx = Transaction.objects.filter(public_id=reference, gateway=maishapay.PROVIDER).first()
         if tx is not None:
             log_event(tx, TransactionEvent.WEBHOOK, "Retour de la page carte MaishaPay", params=params)
-            if not tx.is_final:
+            if not tx.is_final or tx.status == Transaction.STATUS_EXPIRED:
                 try:
                     tx = confirm_card_with_provider(tx, source="callback")
                 except maishapay.MaishaPayError as exc:

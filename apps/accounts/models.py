@@ -23,6 +23,8 @@ class User(AbstractBaseUser, PermissionsMixin):
     is_active = models.BooleanField("actif", default=True)
     is_staff = models.BooleanField("accès à l'administration", default=False)
     date_joined = models.DateTimeField("date d'inscription", default=timezone.now)
+    # Adresse confirmée par un code envoyé par email. Sans confirmation : aucun jeton, compte supprimé après 48 h.
+    email_verified_at = models.DateTimeField("email vérifié le", null=True, blank=True)
 
     objects = UserManager()
 
@@ -43,11 +45,23 @@ class User(AbstractBaseUser, PermissionsMixin):
             self.email = self.email.strip().lower()
         super().save(*args, **kwargs)
 
+    @property
+    def email_verified(self):
+        return self.email_verified_at is not None
+
 
 class PasswordResetCode(models.Model):
-    """Code à 6 chiffres envoyé par email. Seule une empreinte (hash) est stockée."""
+    """Code à 6 chiffres envoyé par email (mot de passe oublié ou confirmation de l'adresse).
+
+    Seule une empreinte (hash) est stockée.
+    """
+
+    PURPOSE_RESET = "reset"
+    PURPOSE_VERIFY = "verify"
+    PURPOSE_CHOICES = [(PURPOSE_RESET, "Mot de passe oublié"), (PURPOSE_VERIFY, "Confirmation de l'email")]
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="password_reset_codes")
+    purpose = models.CharField("usage", max_length=10, choices=PURPOSE_CHOICES, default=PURPOSE_RESET, db_index=True)
     code_hash = models.CharField(max_length=128)
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()
@@ -63,15 +77,17 @@ class PasswordResetCode(models.Model):
         return f"Code pour {self.user} ({self.created_at:%d/%m/%Y %H:%M})"
 
     @classmethod
-    def issue_for(cls, user):
-        """Invalide les anciens codes et en crée un nouveau. Retourne (objet, code en clair)."""
+    def issue_for(cls, user, purpose=PURPOSE_RESET):
+        """Invalide les anciens codes du même usage et en crée un nouveau. Retourne (objet, code en clair)."""
         now = timezone.now()
-        cls.objects.filter(user=user, used_at__isnull=True).update(used_at=now)
+        cls.objects.filter(user=user, purpose=purpose, used_at__isnull=True).update(used_at=now)
         raw_code = f"{secrets.randbelow(1_000_000):06d}"
+        ttl = settings.EMAIL_VERIFICATION_CODE_TTL_MINUTES if purpose == cls.PURPOSE_VERIFY else settings.PASSWORD_RESET_CODE_TTL_MINUTES
         obj = cls.objects.create(
             user=user,
+            purpose=purpose,
             code_hash=make_password(raw_code),
-            expires_at=now + timedelta(minutes=settings.PASSWORD_RESET_CODE_TTL_MINUTES),
+            expires_at=now + timedelta(minutes=ttl),
         )
         return obj, raw_code
 
