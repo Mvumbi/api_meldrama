@@ -217,6 +217,19 @@ MONERAILS_API_KEY = env("MONERAILS_API_KEY", default="")
 MONERAILS_WEBHOOK_SECRET = env("MONERAILS_WEBHOOK_SECRET", default="")
 MONERAILS_TIMEOUT = env.int("MONERAILS_TIMEOUT", default=20)
 
+# Prestataire du paiement par carte : "geniuspay" (par défaut) ou "maishapay"
+CARD_PROVIDER = env("CARD_PROVIDER", default="geniuspay").strip().lower()
+
+# GeniusPay — paiement par carte bancaire (page sécurisée GeniusPay, montant en F CFA XOF)
+GENIUSPAY_BASE_URL = env("GENIUSPAY_BASE_URL", default="https://geniuspay.ci/api/v1/merchant")
+GENIUSPAY_API_KEY = env("GENIUSPAY_API_KEY", default="")
+GENIUSPAY_API_SECRET = env("GENIUSPAY_API_SECRET", default="")
+GENIUSPAY_WEBHOOK_SECRET = env("GENIUSPAY_WEBHOOK_SECRET", default="")
+GENIUSPAY_TIMEOUT = env.int("GENIUSPAY_TIMEOUT", default=20)
+GENIUSPAY_WEBHOOK_TOLERANCE = env.int("GENIUSPAY_WEBHOOK_TOLERANCE", default=300)  # secondes
+GENIUSPAY_CARD_PAYMENT_METHOD = env("GENIUSPAY_CARD_PAYMENT_METHOD", default="card")
+GENIUSPAY_CARD_CURRENCY = env("GENIUSPAY_CARD_CURRENCY", default="XOF")
+
 # MaishaPay — paiement par carte bancaire (page hébergée CyberSource, montant en dollars)
 MAISHAPAY_BASE_URL = env("MAISHAPAY_BASE_URL", default="https://marchand.maishapay.online/api")
 MAISHAPAY_PUBLIC_KEY = env("MAISHAPAY_PUBLIC_KEY", default="")

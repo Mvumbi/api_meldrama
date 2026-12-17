@@ -39,7 +39,9 @@ class CountrySerializer(serializers.ModelSerializer):
         fields = ["code", "name", "flag", "dial_code", "currency", "phone_digits", "mobile_money", "card", "operators"]
 
     def get_card(self, obj):
-        return maishapay.is_configured()
+        from .services import card_configured
+
+        return card_configured()
 
     def get_mobile_money(self, obj):
         return obj.mobile_money_enabled and any(op.is_active for op in obj.operators.all())
@@ -78,7 +80,10 @@ class CheckoutSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         if attrs.get("method") == Transaction.METHOD_CARD:
-            # La carte se saisit sur la page sécurisée MaishaPay : seul le type de carte est requis.
+            if settings.CARD_PROVIDER != maishapay.PROVIDER:
+                # GeniusPay : carte et titulaire se saisissent sur sa page sécurisée, rien à demander ici.
+                return attrs
+            # MaishaPay : type de carte et nom du titulaire demandés dans l'app.
             errors = {}
             if not attrs.get("card_provider"):
                 errors["card_provider"] = "Choisis le type de ta carte."
@@ -106,5 +111,5 @@ def transaction_payload(tx, subscription=None):
         "plan": tx.plan.code,
         "redirect_url": tx.checkout_url or None,
         "subscription": subscription,
-        "sandbox": (tx.environment == "test") if tx.environment else not str(settings.MONERAILS_API_KEY).startswith("mr_live_"),
+        "sandbox": (tx.environment in ("test", "sandbox")) if tx.environment else not str(settings.MONERAILS_API_KEY).startswith("mr_live_"),
     }

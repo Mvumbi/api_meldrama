@@ -25,7 +25,7 @@ from apps.subscriptions.models import PricingSettings
 from apps.subscriptions.pricing import local_amount, rate_for
 from apps.subscriptions.services import grant_subscription
 
-from . import maishapay, monerails
+from . import geniuspay, maishapay, monerails
 from .models import Country, Transaction, TransactionEvent, WebhookEvent
 
 logger = logging.getLogger("apps.payments")
@@ -90,7 +90,7 @@ def create_checkout(*, user, plan, country_code="", series=None, client_referenc
     son opérateur et saisit son numéro sur la page sécurisée Monerails.
     """
     card = method == Transaction.METHOD_CARD
-    configured = maishapay.is_configured() if card else monerails.is_configured()
+    configured = card_configured() if card else monerails.is_configured()
     if not configured or not settings.PAYMENT_SUCCESS_URL:
         raise PaymentError("Le paiement n'est pas encore disponible. Réessaie un peu plus tard.", 503, "NOT_CONFIGURED")
 
@@ -108,6 +108,11 @@ def create_checkout(*, user, plan, country_code="", series=None, client_referenc
         raise PaymentError("Un paiement est déjà en cours de création.", 429, "IN_PROGRESS")
     try:
         _guard_against_abuse(user)
+        if card and card_provider_name() == geniuspay.PROVIDER:
+            return _create_geniuspay_card_checkout(
+                user=user, plan=plan, country_code=(country_code or "").upper()[:2], series=series,
+                client_reference=client_reference, ip=ip, user_agent=user_agent,
+            )
         if card:
             return _create_card_checkout(
                 user=user, plan=plan, country_code=(country_code or "").upper()[:2], series=series,
@@ -186,6 +191,229 @@ def _create_checkout(*, user, plan, country_code, series, client_reference, ip, 
         raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502)
     log_event(tx, TransactionEvent.SENT, tx.reference, mode=tx.environment)
     return tx
+
+
+# ------------------------------------------------------------------ Carte bancaire : choix du prestataire
+
+
+def card_provider_name():
+    """Prestataire de la carte bancaire choisi dans le .env (CARD_PROVIDER) : geniuspay ou maishapay."""
+    return maishapay.PROVIDER if settings.CARD_PROVIDER == maishapay.PROVIDER else geniuspay.PROVIDER
+
+
+def card_configured():
+    if card_provider_name() == maishapay.PROVIDER:
+        return maishapay.is_configured()
+    return geniuspay.is_configured()
+
+
+def card_charge(plan, pricing=None):
+    """(montant, devise) réellement débités par carte : dollars (MaishaPay) ou F CFA XOF (GeniusPay)."""
+    if card_provider_name() == maishapay.PROVIDER:
+        return maishapay.cents(plan.price_usd), maishapay.CURRENCY
+    currency = settings.GENIUSPAY_CARD_CURRENCY.upper()
+    return local_amount(plan.price_usd, pricing or PricingSettings.load(), currency), currency
+
+
+# ------------------------------------------------------------------ Carte bancaire (GeniusPay)
+
+# Statuts GeniusPay -> statuts MelDrama
+GENIUSPAY_STATUS = {
+    "pending": Transaction.STATUS_PENDING,
+    "initiated": Transaction.STATUS_PENDING,
+    "processing": Transaction.STATUS_PROCESSING,
+    "completed": Transaction.STATUS_COMPLETED,
+    "success": Transaction.STATUS_COMPLETED,
+    "succeeded": Transaction.STATUS_COMPLETED,
+    "paid": Transaction.STATUS_COMPLETED,
+    "failed": Transaction.STATUS_FAILED,
+    "cancelled": Transaction.STATUS_CANCELLED,
+    "canceled": Transaction.STATUS_CANCELLED,
+    "expired": Transaction.STATUS_EXPIRED,
+    "refunded": Transaction.STATUS_REFUNDED,
+}
+GENIUSPAY_OPEN = ("", "pending", "initiated", "processing")
+
+
+def _create_geniuspay_card_checkout(*, user, plan, country_code, series, client_reference, ip, user_agent):
+    pricing = PricingSettings.load()
+    amount, currency = card_charge(plan, pricing)
+    country = Country.objects.filter(code=country_code).first() if country_code else None
+    tx = Transaction.objects.create(
+        user=user, plan=plan, series=series, method=Transaction.METHOD_CARD, country=country,
+        country_code=country_code, gateway=geniuspay.PROVIDER, amount=amount, currency=currency,
+        amount_usd=plan.price_usd, usd_rate=rate_for(currency, pricing),
+        client_reference=client_reference[:64], ip_address=ip, user_agent=(user_agent or "")[:255],
+    )
+    log_event(
+        tx, TransactionEvent.CREATED, f"{plan.name} · {plan.price_usd} $ → {amount} {currency} · carte (GeniusPay)",
+        series=series.slug if series else "", usd=str(plan.price_usd), country=country_code,
+    )
+    body = {
+        "amount": amount,
+        "currency": currency,
+        "description": f"MelDrama — abonnement {plan.name} ({plan.price_usd} $)"[:500],
+        "external_reference": str(tx.public_id),
+        "payment_method": settings.GENIUSPAY_CARD_PAYMENT_METHOD,
+        "customer": {"name": (user.full_name or user.email)[:100], "email": user.email},
+        "metadata": {
+            "transaction_id": str(tx.public_id), "user_id": str(user.pk), "plan": plan.code, "method": "card",
+            "price_usd": str(plan.price_usd), "series": series.slug if series else "",
+        },
+        "success_url": settings.PAYMENT_SUCCESS_URL,
+    }
+    if settings.PAYMENT_ERROR_URL:
+        body["error_url"] = settings.PAYMENT_ERROR_URL
+    try:
+        data = geniuspay.create_payment(body, transaction=tx, idempotency_key=str(tx.public_id))
+    except geniuspay.GeniusPayError as exc:
+        tx.status = Transaction.STATUS_FAILED
+        tx.failure_reason = str(exc)[:255]
+        tx.save(update_fields=["status", "failure_reason", "updated_at"])
+        log_event(tx, TransactionEvent.PROVIDER_ERROR, str(exc), http_status=exc.status, code=exc.code)
+        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 502) from exc
+
+    tx.reference = str(data.get("reference") or "")[:64]
+    tx.checkout_url = _safe_url(data.get("checkout_url")) or _safe_url(data.get("payment_url"))
+    tx.provider_status = str(data.get("status") or "").lower()[:30]
+    tx.provider_gateway = str(data.get("gateway") or "card")[:30]
+    tx.environment = str(data.get("environment") or geniuspay.key_environment())[:10]
+    _store_geniuspay_amounts(tx, data)
+    if not tx.checkout_url or not tx.reference:
+        tx.status = Transaction.STATUS_FAILED
+        tx.failure_reason = "Réponse GeniusPay sans page de paiement"
+        tx.save()
+        log_event(tx, TransactionEvent.PROVIDER_ERROR, tx.failure_reason)
+        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 502)
+    tx.save()
+    log_event(tx, TransactionEvent.SENT, tx.reference, gateway=tx.provider_gateway, mode=tx.environment,
+              replay=bool(data.get("idempotent_replay")))
+    return tx
+
+
+def _store_geniuspay_amounts(tx, data):
+    fees, net = _int_or_none(data.get("fees")), _int_or_none(data.get("net_amount"))
+    if fees is not None and fees >= 0:
+        tx.fees = fees
+    if net is not None and net >= 0:
+        tx.net_amount = net
+
+
+def _geniuspay_problem(tx, data):
+    """Contrôles avant d'ouvrir l'accès : montant, devise, référence, environnement. Renvoie le motif ou ""."""
+    received = _int_or_none(data.get("amount"))
+    if received is None or received < tx.amount:
+        return f"Montant reçu {received} inférieur au prix {tx.amount}"
+    currency = str(data.get("currency") or "").upper()
+    if currency and currency != tx.currency.upper():
+        return f"Devise reçue {currency} au lieu de {tx.currency}"
+    reference = str(data.get("reference") or "")
+    if reference and tx.reference and reference != tx.reference:
+        return f"Référence {reference} différente de {tx.reference}"
+    external = str(data.get("external_reference") or "")
+    if external and external != str(tx.public_id):
+        return "Référence externe différente de la transaction"
+    environment = str(data.get("environment") or "").lower()
+    if geniuspay.key_environment() == "live" and environment and environment != "live":
+        return f"Paiement de test ({environment}) refusé en production"
+    return ""
+
+
+@db_transaction.atomic
+def apply_geniuspay_data(tx_id, data, source="api"):
+    """Applique l'état confirmé par l'API GeniusPay. Idempotent : une transaction n'active qu'une période."""
+    tx = Transaction.objects.select_for_update().select_related("plan", "user").get(pk=tx_id)
+    now = timezone.now()
+    provider_status = str(data.get("status") or "").lower()[:30]
+    new_status = GENIUSPAY_STATUS.get(provider_status)
+    old_status = tx.status
+    tx.last_checked_at = now
+    tx.provider_status = provider_status or tx.provider_status
+    _store_geniuspay_amounts(tx, data)
+    # Confirmé après notre expiration (retour du client perdu) : le client a payé, il doit avoir son accès.
+    late_success = old_status == Transaction.STATUS_EXPIRED and new_status == Transaction.STATUS_COMPLETED
+
+    if tx.is_final and not late_success:
+        pass
+    elif new_status == Transaction.STATUS_COMPLETED:
+        tx.amount_received = _int_or_none(data.get("amount"))
+        problem = _geniuspay_problem(tx, data)
+        if problem:
+            tx.status = Transaction.STATUS_FAILED
+            tx.failure_reason = problem[:255]
+            event = TransactionEvent.AMOUNT_MISMATCH if "Montant" in problem else TransactionEvent.VERIFICATION_FAILED
+            log_event(tx, event, problem, source=source)
+            logger.error("Transaction carte %s refusée : %s", tx.public_id, problem)
+        else:
+            if tx.net_amount is None:
+                tx.net_amount = tx.amount_received - (tx.fees or 0)
+            tx.subscription = grant_subscription(tx.user, tx.plan, amount_paid=tx.amount)
+            tx.status = Transaction.STATUS_COMPLETED
+            tx.completed_at = now
+            log_event(
+                tx, TransactionEvent.SUBSCRIPTION_GRANTED,
+                f"Accès jusqu'au {timezone.localtime(tx.subscription.end_at):%d/%m/%Y %H:%M}",
+                subscription_id=tx.subscription.pk, provider_reference=tx.reference,
+            )
+    elif new_status in (Transaction.STATUS_FAILED, Transaction.STATUS_CANCELLED, Transaction.STATUS_EXPIRED):
+        tx.status = new_status
+        tx.failure_reason = str(data.get("failure_reason") or data.get("message") or "")[:255]
+    elif new_status == Transaction.STATUS_PROCESSING:
+        tx.status = Transaction.STATUS_PROCESSING
+    elif tx.created_at < now - timedelta(minutes=settings.PAYMENT_PENDING_MINUTES):
+        tx.status = Transaction.STATUS_EXPIRED
+        log_event(tx, TransactionEvent.EXPIRED, "Délai de paiement dépassé")
+
+    tx.save()
+    if tx.status != old_status:
+        log_event(tx, TransactionEvent.STATUS_CHANGED, f"{old_status} → {tx.status}", source=source)
+    return tx
+
+
+def confirm_geniuspay(tx, source="api"):
+    data = geniuspay.get_payment(tx.reference, transaction=tx)
+    return apply_geniuspay_data(tx.pk, data, source=source)
+
+
+def geniuspay_find_transaction(tx_data):
+    metadata = tx_data.get("metadata") if isinstance(tx_data.get("metadata"), dict) else {}
+    for value in (metadata.get("transaction_id"), tx_data.get("external_reference")):
+        if value:
+            try:
+                tx = Transaction.objects.filter(public_id=str(value), gateway=geniuspay.PROVIDER).first()
+            except Exception:  # valeur qui n'est pas un UUID
+                tx = None
+            if tx:
+                return tx
+    reference = str(tx_data.get("reference") or "")[:64]
+    if reference:
+        return Transaction.objects.filter(reference=reference, gateway=geniuspay.PROVIDER).first()
+    return None
+
+
+def process_geniuspay_webhook(webhook_id):
+    """Notification GeniusPay valide : on redemande toujours l'état réel à l'API GeniusPay."""
+    webhook = WebhookEvent.objects.filter(pk=webhook_id).select_related("transaction").first()
+    if webhook is None:
+        return
+    tx = webhook.transaction
+    try:
+        if tx is None:
+            webhook.status = WebhookEvent.STATUS_IGNORED
+            webhook.error = "Transaction inconnue"
+        else:
+            log_event(tx, TransactionEvent.WEBHOOK, webhook.event_type, webhook_id=webhook.pk)
+            confirm_geniuspay(tx, source="webhook")
+            webhook.status = WebhookEvent.STATUS_PROCESSED
+    except geniuspay.GeniusPayError as exc:
+        webhook.status = WebhookEvent.STATUS_ERROR
+        webhook.error = str(exc)[:255]
+    except Exception as exc:  # tracé, jamais silencieux
+        logger.exception("Erreur de traitement du webhook GeniusPay %s", webhook_id)
+        webhook.status = WebhookEvent.STATUS_ERROR
+        webhook.error = str(exc)[:255]
+    webhook.processed_at = timezone.now()
+    webhook.save(update_fields=["status", "error", "processed_at"])
 
 
 # ------------------------------------------------------------------ Carte bancaire (MaishaPay)
@@ -459,19 +687,21 @@ def confirm_with_provider(tx, source="api"):
 
 def refresh_from_provider(tx, min_interval_seconds=4, source="app"):
     """Revérifie une transaction ouverte auprès du prestataire (au plus toutes les quelques secondes)."""
-    if tx.gateway not in (PROVIDER, maishapay.PROVIDER):
+    if tx.gateway not in (PROVIDER, maishapay.PROVIDER, geniuspay.PROVIDER):
         return tx
     if tx.is_final and not _late_card_candidate(tx):
         return tx
-    if tx.gateway == PROVIDER and not tx.reference:
+    if tx.gateway in (PROVIDER, geniuspay.PROVIDER) and not tx.reference:
         return tx
     if tx.last_checked_at and tx.last_checked_at > timezone.now() - timedelta(seconds=min_interval_seconds):
         return tx
     try:
         if tx.gateway == maishapay.PROVIDER:
             return confirm_card_with_provider(tx, source=source)
+        if tx.gateway == geniuspay.PROVIDER:
+            return confirm_geniuspay(tx, source=source)
         return confirm_with_provider(tx, source=source)
-    except (monerails.MonerailsError, maishapay.MaishaPayError):
+    except (monerails.MonerailsError, maishapay.MaishaPayError, geniuspay.GeniusPayError):
         Transaction.objects.filter(pk=tx.pk).update(last_checked_at=timezone.now())
         tx.refresh_from_db()
         return tx
@@ -480,21 +710,24 @@ def refresh_from_provider(tx, min_interval_seconds=4, source="app"):
 LATE_CARD_DAYS = 3
 
 
+LATE_OPEN_STATUSES = ["", "PENDING", *GENIUSPAY_OPEN]
+
+
 def _late_card_candidate(tx):
-    """Paiement carte expiré récemment alors que MaishaPay n'avait pas encore de statut final."""
+    """Paiement carte expiré chez nous alors que le prestataire n'avait pas encore de statut final."""
     return (
-        tx.gateway == maishapay.PROVIDER and tx.status == Transaction.STATUS_EXPIRED
-        and tx.provider_status in ("", "PENDING")
+        tx.gateway in (maishapay.PROVIDER, geniuspay.PROVIDER) and tx.status == Transaction.STATUS_EXPIRED
+        and tx.provider_status in LATE_OPEN_STATUSES and bool(tx.reference or tx.gateway == maishapay.PROVIDER)
         and tx.created_at >= timezone.now() - timedelta(days=LATE_CARD_DAYS)
     )
 
 
 def recheck_late_card_payments(limit=100):
-    """Revérifie les paiements carte expirés des 3 derniers jours encore « PENDING » chez MaishaPay."""
+    """Revérifie les paiements carte expirés des 3 derniers jours encore « en attente » chez le prestataire."""
     since = timezone.now() - timedelta(days=LATE_CARD_DAYS)
     candidates = Transaction.objects.filter(
-        gateway=maishapay.PROVIDER, status=Transaction.STATUS_EXPIRED, provider_status__in=["", "PENDING"],
-        created_at__gte=since,
+        gateway__in=[maishapay.PROVIDER, geniuspay.PROVIDER], status=Transaction.STATUS_EXPIRED,
+        provider_status__in=LATE_OPEN_STATUSES, created_at__gte=since,
     ).order_by("created_at")[:limit]
     recovered = 0
     for tx in candidates:

@@ -21,6 +21,7 @@ CARD_KEYS = dict(
     MAISHAPAY_SECRET_KEY="MP-SBSK-secret-test",
     MAISHAPAY_GATEWAY_MODE="0",
     MAISHAPAY_CALLBACK_URL="https://api.meldrama.com/api/payments/callback/maishapay/",
+    CARD_PROVIDER="maishapay",
 )
 
 

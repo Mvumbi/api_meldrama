@@ -1,7 +1,8 @@
-"""Client de l'API Marchand GeniusPay.
+"""Client de l'API Marchand GeniusPay — utilisé pour le paiement par carte bancaire.
 
 Appelé uniquement depuis le serveur : les clés ne quittent jamais Django. Chaque appel est
-journalisé (ProviderCall) sans les clés, avec le numéro de téléphone masqué.
+journalisé (ProviderCall) sans les clés, avec l'email et le téléphone masqués.
+Le client saisit sa carte sur la page sécurisée GeniusPay : MelDrama ne voit jamais de numéro de carte.
 """
 
 import copy
@@ -24,6 +25,9 @@ class GeniusPayError(Exception):
         self.status = status
         self.payload = payload or {}
         self.code = code
+
+
+PROVIDER = "geniuspay"
 
 
 def is_configured():
@@ -62,7 +66,7 @@ def _log_call(transaction, method, path, status, ok, started, body, response, er
         ProviderCall.objects.create(
             transaction=transaction,
             method=method,
-            endpoint=path[:200],
+            endpoint=f"geniuspay{path}"[:200],
             status_code=status,
             success=ok,
             duration_ms=int((time.monotonic() - started) * 1000),

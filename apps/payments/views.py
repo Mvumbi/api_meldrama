@@ -14,7 +14,7 @@ from rest_framework.views import APIView
 
 from apps.subscriptions.services import subscription_status
 
-from . import maishapay, monerails
+from . import geniuspay, maishapay, monerails
 from .models import Transaction, TransactionEvent, WebhookEvent
 from .security import (
     CheckoutBurstThrottle,
@@ -30,7 +30,12 @@ from .services import (
     PaymentError,
     confirm_card_with_provider,
     create_checkout,
+    card_charge,
+    card_configured,
+    card_provider_name,
+    geniuspay_find_transaction,
     log_event,
+    process_geniuspay_webhook,
     find_transaction,
     payable_countries,
     process_webhook,
@@ -39,12 +44,26 @@ from .services import (
 )
 
 logger = logging.getLogger("apps.payments")
-COUNTRIES_CACHE_KEY = "payments:countries:v3"
+COUNTRIES_CACHE_KEY = "payments:countries:v4"
 
 
 def _payload(tx, user):
     sub = subscription_status(user) if tx.status == Transaction.STATUS_COMPLETED else None
     return transaction_payload(tx, sub)
+
+
+def _card_options():
+    """Ce que l'app doit savoir de la carte bancaire. Avec GeniusPay, tout se saisit sur sa page sécurisée
+    (type de carte et titulaire compris) ; avec MaishaPay, l'app demande le type de carte et le titulaire."""
+    provider = card_provider_name()
+    maisha = provider == maishapay.PROVIDER
+    return {
+        "card": card_configured(),
+        "card_provider": provider,
+        "card_currency": maishapay.CURRENCY if maisha else settings.GENIUSPAY_CARD_CURRENCY.upper(),
+        "card_providers": [{"code": k, "name": v} for k, v in maishapay.CARD_PROVIDERS.items()] if maisha else [],
+        "card_details_required": maisha,
+    }
 
 
 class CountriesView(APIView):
@@ -61,10 +80,8 @@ class CountriesView(APIView):
             data = {
                 "countries": CountrySerializer(countries, many=True, context={"request": request}).data,
                 "provider": "monerails",
-                # Carte bancaire : tous les pays, montant en dollars, page sécurisée MaishaPay.
-                "card": maishapay.is_configured(),
-                "card_currency": maishapay.CURRENCY,
-                "card_providers": [{"code": k, "name": v} for k, v in maishapay.CARD_PROVIDERS.items()],
+                # Carte bancaire : tous les pays, page sécurisée du prestataire carte (GeniusPay ou MaishaPay).
+                **_card_options(),
             }
             cache.set(COUNTRIES_CACHE_KEY, data, 600)
         return Response(data)
@@ -231,3 +248,71 @@ class MaishaPayCallbackView(APIView):
 
     def post(self, request, reference):
         return self._handle(request, reference)
+
+
+GENIUSPAY_SAFE_HEADERS = ("X-Webhook-Event", "X-Webhook-Timestamp", "X-Webhook-Environment", "User-Agent", "Content-Type")
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class GeniusPayWebhookView(APIView):
+    """Notifications GeniusPay (paiement par carte) : tout est enregistré, seules les signatures valides
+    sont traitées, et l'état réel est toujours redemandé à l'API GeniusPay."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [WebhookThrottle]
+
+    def post(self, request):
+        ip = client_ip(request)
+        length = int(request.META.get("CONTENT_LENGTH") or 0)
+        if length > settings.PAYMENT_WEBHOOK_MAX_BYTES:
+            logger.warning("Webhook GeniusPay trop volumineux (%s octets) depuis %s", length, ip)
+            return Response({"detail": "Payload too large"}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+        raw = request.body
+        headers = {h: request.headers.get(h, "")[:200] for h in GENIUSPAY_SAFE_HEADERS if request.headers.get(h)}
+        try:
+            payload = json.loads(raw.decode())
+            if not isinstance(payload, dict):
+                raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+
+        valid = geniuspay.verify_signature(
+            raw, request.headers.get("X-Webhook-Timestamp", ""), request.headers.get("X-Webhook-Signature", "")
+        )
+        if not valid or payload is None:
+            WebhookEvent.objects.create(
+                status=WebhookEvent.STATUS_REJECTED, signature_valid=valid, headers=headers, ip_address=ip,
+                payload={"raw": raw[:2000].decode(errors="replace")},
+                error="Signature invalide" if not valid else "Contenu illisible",
+            )
+            logger.warning("Webhook GeniusPay refusé depuis %s", ip)
+            return Response({"detail": "Invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+
+        event_type = str(payload.get("event") or request.headers.get("X-Webhook-Event") or "")[:50]
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        tx_data = data.get("transaction") if isinstance(data.get("transaction"), dict) else data
+        environment = str(data.get("environment") or request.headers.get("X-Webhook-Environment") or "")[:10]
+        reference = str(tx_data.get("reference") or "")[:64]
+        event_id = str(
+            payload.get("id") or f"gp:{event_type}:{reference or tx_data.get('id', '')}:{payload.get('timestamp', '')}"
+        )[:120]
+        # Une notification sandbox n'agit jamais sur la production (et inversement).
+        mismatch = environment in ("sandbox", "live") and environment != geniuspay.key_environment()
+        tx = None if mismatch else geniuspay_find_transaction(tx_data)
+        try:
+            with db_transaction.atomic():
+                webhook = WebhookEvent.objects.create(
+                    event_id=event_id, event_type=event_type, environment=environment, reference=reference,
+                    transaction=tx, signature_valid=True,
+                    status=WebhookEvent.STATUS_IGNORED if mismatch else WebhookEvent.STATUS_RECEIVED,
+                    payload=payload, headers=headers, ip_address=ip,
+                    error="Environnement différent" if mismatch else "",
+                )
+        except IntegrityError:
+            return Response({"detail": "Déjà reçu"})
+        if not mismatch and event_type.startswith("payment."):
+            run_in_background(process_geniuspay_webhook, webhook.pk)
+        elif not mismatch:
+            WebhookEvent.objects.filter(pk=webhook.pk).update(status=WebhookEvent.STATUS_IGNORED, error="Événement non géré")
+        return Response({"detail": "OK"})
