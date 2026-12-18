@@ -139,6 +139,8 @@ class NotificationState(models.Model):
         verbose_name="compte",
     )
     seen_at = models.DateTimeField("notifications lues jusqu'au", null=True, blank=True)
+    # Notifications ouvertes une à une après seen_at (identifiants, les plus récents en dernier).
+    read_ids = models.JSONField("notifications lues", default=list, blank=True)
 
     class Meta:
         verbose_name = "état des notifications"

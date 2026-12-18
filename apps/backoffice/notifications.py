@@ -1,8 +1,8 @@
 """Notifications du tableau de bord, calculées à partir des données existantes.
 
 Rien n'est dupliqué en base : chaque membre ne voit que les événements que ses permissions
-lui autorisent (paiements, inscriptions, vidéos), et seule la date de sa dernière lecture
-est enregistrée (NotificationState).
+lui autorisent (paiements, inscriptions, comptes verrouillés, vidéos). Seuls sont enregistrés
+la date de « tout marquer comme lu » et les notifications ouvertes une à une (NotificationState).
 """
 
 from datetime import timedelta
@@ -68,12 +68,20 @@ def build_feed(user, perms) -> list[dict]:
             })
 
     if "users.view" in perms:
-        users = get_user_model().objects.filter(date_joined__gte=since).order_by("-date_joined")[:LIMIT]
+        User = get_user_model()
+        # Inscriptions confirmées seulement : les robots qui ne confirment jamais ne font pas de bruit.
+        users = User.objects.filter(email_verified_at__gte=since).order_by("-email_verified_at")[:LIMIT]
         for u in users:
             items.append({
                 "id": f"user-{u.pk}", "type": "signup", "level": "info",
                 "title": "Nouvel inscrit", "body": _who(u),
-                "at": u.date_joined, "link": f"/admin/utilisateurs/{u.pk}",
+                "at": u.email_verified_at, "link": f"/admin/utilisateurs/{u.pk}",
+            })
+        for u in User.objects.filter(locked_at__gte=since).order_by("-locked_at")[:LIMIT]:
+            items.append({
+                "id": f"lock-{u.pk}-{int(u.locked_at.timestamp())}", "type": "account_locked", "level": "danger",
+                "title": "Compte verrouillé (tentatives répétées)", "body": _who(u),
+                "at": u.locked_at, "link": f"/admin/utilisateurs/{u.pk}",
             })
 
     if "series.view" in perms:
@@ -97,9 +105,10 @@ def build_feed(user, perms) -> list[dict]:
 def payload(user, perms) -> dict:
     state = NotificationState.objects.filter(user=user).first()
     seen_at = state.seen_at if state else None
+    read_ids = set(state.read_ids if state else [])
     items = build_feed(user, perms)
     for item in items:
-        item["unread"] = seen_at is None or item["at"] > seen_at
+        item["unread"] = (seen_at is None or item["at"] > seen_at) and item["id"] not in read_ids
         item["at"] = item["at"].isoformat()
     return {
         "unread": sum(1 for i in items if i["unread"]),
@@ -109,4 +118,19 @@ def payload(user, perms) -> dict:
 
 
 def mark_seen(user):
-    NotificationState.objects.update_or_create(user=user, defaults={"seen_at": timezone.now()})
+    """Tout marquer comme lu."""
+    NotificationState.objects.update_or_create(user=user, defaults={"seen_at": timezone.now(), "read_ids": []})
+
+
+MAX_READ_IDS = 300
+
+
+def mark_read(user, item_id):
+    """Une seule notification lue (ouverte depuis la cloche)."""
+    item_id = str(item_id or "")[:80]
+    if not item_id:
+        return
+    state, _ = NotificationState.objects.get_or_create(user=user)
+    ids = [i for i in (state.read_ids or []) if i != item_id] + [item_id]
+    state.read_ids = ids[-MAX_READ_IDS:]
+    state.save(update_fields=["read_ids"])

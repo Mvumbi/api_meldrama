@@ -5,6 +5,7 @@ action sensible est enregistrée dans le journal (AdminActionLog).
 """
 
 import csv
+from datetime import timedelta
 import secrets
 import string
 
@@ -25,6 +26,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
+from apps.accounts import lockout
 from apps.catalog.models import Series, WatchProgress
 from apps.payments.models import Transaction
 from apps.subscriptions.models import Subscription
@@ -339,6 +341,7 @@ class UserListView(AdminAPIView):
             last_country=_latest_visit("country_code"),
             last_city=_latest_visit("city"),
             last_device=_latest_visit("device_type"),
+            last_visit=Subquery(Visit.objects.filter(user=OuterRef("pk")).order_by("-last_seen").values("last_seen")[:1]),
         ).select_related("staff_profile__role")
         search = (request.query_params.get("search") or "").strip()[:100]
         if search:
@@ -356,6 +359,8 @@ class UserListView(AdminAPIView):
             qs = qs.filter(purchases=0)
         elif flt == "unverified":
             qs = qs.filter(email_verified_at__isnull=True)
+        elif flt == "locked":
+            qs = qs.filter(Q(locked_at__isnull=False) | Q(login_locked_until__gt=now))
         country = (request.query_params.get("country") or "").upper()
         if len(country) == 2 and country.isalpha():
             qs = qs.filter(last_country=country)
@@ -369,6 +374,21 @@ class UserListView(AdminAPIView):
         return self.paginate(request, qs.order_by(ordering, "-pk"), _user_row)
 
 
+def _security(u):
+    """État de sécurité du compte pour le tableau de bord."""
+    if u.locked_at:
+        return {"state": "locked", "since": _iso(u.locked_at), "reason": u.lock_reason}
+    if u.lock_seconds_remaining:
+        return {"state": "blocked", "until": _iso(u.login_locked_until), "minutes": max(1, -(-u.lock_seconds_remaining // 60))}
+    return {"state": "ok", "failed_attempts": u.failed_login_attempts}
+
+
+def _last_seen(u):
+    """Dernière activité réelle : connexion (mot de passe, code, renouvellement) ou dernière visite connectée."""
+    dates = [d for d in (u.last_login, getattr(u, "last_visit", None)) if d]
+    return max(dates) if dates else None
+
+
 def _user_row(u):
     try:
         member = u.staff_profile
@@ -376,8 +396,8 @@ def _user_row(u):
         member = None
     return {
         "id": u.pk, "email": u.email, "full_name": u.full_name, "phone": stats.mask_phone(u.phone),
-        "date_joined": _iso(u.date_joined), "last_login": _iso(u.last_login), "is_active": u.is_active,
-        "email_verified": u.email_verified_at is not None,
+        "date_joined": _iso(u.date_joined), "last_login": _iso(_last_seen(u)), "is_active": u.is_active,
+        "email_verified": u.email_verified_at is not None, "security": _security(u),
         "is_subscribed": getattr(u, "is_subscribed", False), "purchases": getattr(u, "purchases", 0),
         "country_code": getattr(u, "last_country", "") or "", "city": getattr(u, "last_city", "") or "",
         "device_type": getattr(u, "last_device", "") or "",
@@ -389,7 +409,9 @@ class UserDetailView(AdminAPIView):
     required_permission = {"GET": "users.view", "PATCH": "users.manage"}
 
     def get(self, request, pk):
-        u = get_object_or_404(User.objects.select_related("staff_profile__role"), pk=pk)
+        u = get_object_or_404(User.objects.select_related("staff_profile__role").annotate(
+            last_visit=Subquery(Visit.objects.filter(user=OuterRef("pk")).order_by("-last_seen").values("last_seen")[:1]),
+        ), pk=pk)
         now = timezone.now()
         subs = Subscription.objects.filter(user=u).select_related("plan").order_by("-start_at")[:20]
         txs = Transaction.objects.filter(user=u).select_related("plan", "series", "operator", "country").order_by("-created_at")[:20]
@@ -399,7 +421,7 @@ class UserDetailView(AdminAPIView):
         data["phone"] = u.phone if "users.manage" in perms else stats.mask_phone(u.phone)
         data["is_subscribed"] = Subscription.objects.active(now).filter(user=u).exists()
         data["subscriptions"] = [
-            {"plan": s.plan.name, "start_at": _iso(s.start_at), "end_at": _iso(s.end_at), "source": s.get_source_display(),
+            {"id": s.pk, "plan": s.plan.name, "start_at": _iso(s.start_at), "end_at": _iso(s.end_at), "source": s.get_source_display(),
              "amount_paid": s.amount_paid, "active": s.start_at <= now < s.end_at}
             for s in subs
         ]
@@ -414,6 +436,9 @@ class UserDetailView(AdminAPIView):
 
     def patch(self, request, pk):
         u = get_object_or_404(User, pk=pk)
+        action = str(request.data.get("action") or "")
+        if action:
+            return self._security_action(request, u, action)
         if "is_active" not in request.data:
             return Response({"detail": "Rien à modifier."}, status=400)
         if u.pk == request.user.pk:
@@ -426,6 +451,57 @@ class UserDetailView(AdminAPIView):
             u.save(update_fields=["is_active"])
             log_action(request, "user.activate" if value else "user.deactivate", u)
         return Response({"id": u.pk, "is_active": u.is_active})
+
+    def _security_action(self, request, u, action):
+        """Débloquer / verrouiller un compte, confirmer son email (mêmes actions que l'admin Django)."""
+        protected = u.pk == request.user.pk or u.is_superuser or StaffMember.objects.filter(user=u).exists()
+        if action == "unlock":
+            lockout.unlock(u)
+            log_action(request, "user.unlock", u)
+        elif action == "lock":
+            if protected:
+                return Response({"detail": "Impossible de verrouiller votre compte ou celui d'un membre de l'équipe."}, status=403)
+            reason = str(request.data.get("reason") or "").strip()[:150] or "Verrouillé depuis le tableau de bord"
+            lockout.lock(u, reason)
+            log_action(request, "user.lock", u, {"reason": reason})
+        elif action == "confirm_email":
+            if u.email_verified_at is None:
+                u.email_verified_at = timezone.now()
+                u.save(update_fields=["email_verified_at"])
+                log_action(request, "user.confirm_email", u)
+        else:
+            return Response({"detail": "Action inconnue."}, status=400)
+        u.refresh_from_db()
+        return Response({"id": u.pk, "security": _security(u), "email_verified": u.email_verified_at is not None})
+
+
+class UnverifiedPurgeView(AdminAPIView):
+    """Supprime les inscriptions jamais confirmées (robots), plus vieilles que N heures, sans aucun paiement."""
+
+    required_permission = "users.manage"
+
+    def _queryset(self, hours):
+        return User.objects.filter(
+            email_verified_at__isnull=True, is_staff=False, is_superuser=False, staff_profile__isnull=True,
+            date_joined__lt=timezone.now() - timedelta(hours=hours), transactions__isnull=True,
+        )
+
+    def _hours(self, request):
+        try:
+            return min(max(int(request.data.get("hours", request.query_params.get("hours", 1))), 1), 24 * 30)
+        except (TypeError, ValueError):
+            return 1
+
+    def get(self, request):
+        return Response({"count": self._queryset(self._hours(request)).count()})
+
+    def post(self, request):
+        hours = self._hours(request)
+        ids = list(self._queryset(hours).values_list("pk", flat=True)[:5000])
+        User.objects.filter(pk__in=ids).delete()
+        log_action(request, "user.purge_unverified", target_type="users", target_repr=f"{len(ids)} compte(s)",
+                   details={"count": len(ids), "older_than_hours": hours})
+        return Response({"deleted": len(ids)})
 
 
 # ======================================================================== Rôles
@@ -672,7 +748,8 @@ def _looks_like_ip(value: str) -> bool:
 
 # ======================================================================== Notifications
 class NotificationsView(AdminAPIView):
-    """GET : notifications du membre (selon ses permissions). POST : tout marquer comme lu."""
+    """GET : notifications du membre (selon ses permissions).
+    POST {"id": "..."} : une notification lue ; POST sans id : tout marquer comme lu."""
 
     required_permission = None
 
@@ -680,5 +757,9 @@ class NotificationsView(AdminAPIView):
         return Response(notifications.payload(request.user, user_permissions(request.user)))
 
     def post(self, request):
-        notifications.mark_seen(request.user)
+        item_id = request.data.get("id") if hasattr(request.data, "get") else None
+        if item_id:
+            notifications.mark_read(request.user, item_id)
+        else:
+            notifications.mark_seen(request.user)
         return Response(notifications.payload(request.user, user_permissions(request.user)))

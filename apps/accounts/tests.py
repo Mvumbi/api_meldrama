@@ -131,7 +131,7 @@ class AuthTests(APITestCase):
                              {"email": "jacques@example.com", "code": wrong}, format="json")
         res = self.client.post(reverse("auth-password-reset-verify"),
                                {"email": "jacques@example.com", "code": code}, format="json")
-        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.status_code, 429)  # 5 codes faux : formulaire bloqué 30 min
 
     def test_new_request_invalidates_previous_code(self):
         self.register()

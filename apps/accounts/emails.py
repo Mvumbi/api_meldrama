@@ -70,3 +70,17 @@ def send_account_exists_notice(user):
         f"L'équipe MelDrama"
     )
     return _send("Tu as déjà un compte MelDrama", message, user.email)
+
+
+def send_account_locked_notice(user):
+    name = user.full_name or "cher utilisateur"
+    message = (
+        f"Bonjour {name},\n\n"
+        f"Ton compte MelDrama a été verrouillé par sécurité : plusieurs tentatives de connexion avec un "
+        f"mauvais mot de passe ont eu lieu, même après un premier blocage de 30 minutes.\n\n"
+        f"Pour le débloquer toi-même, utilise « Mot de passe oublié » sur le site ou dans l'application : "
+        f"tu recevras un code par email et ton compte sera débloqué dès que tu auras choisi un nouveau mot de passe.\n\n"
+        f"Si ce n'était pas toi, c'est la bonne chose à faire : ton compte reste protégé.\n\n"
+        f"L'équipe MelDrama"
+    )
+    return _send("Ton compte MelDrama a été verrouillé", message, user.email)

@@ -56,7 +56,7 @@ class VerificationTests(APITestCase):
         for _ in range(5):
             self.client.post(reverse("auth-register-verify"), {"email": "awa@example.com", "code": wrong}, format="json")
         res = self.client.post(reverse("auth-register-verify"), {"email": "awa@example.com", "code": code}, format="json")
-        self.assertEqual(res.status_code, 400)  # code bloqué après 5 erreurs
+        self.assertEqual(res.status_code, 429)  # 5 codes faux : formulaire bloqué 30 min  # code bloqué après 5 erreurs
 
     def test_login_refused_until_verified(self):
         self.register()

@@ -86,6 +86,20 @@ DATABASES = {
 }
 
 AUTH_USER_MODEL = "accounts.User"
+# Refuse les comptes bloqués/verrouillés et compte les échecs de connexion (site, application, admin Django).
+AUTHENTICATION_BACKENDS = ["apps.accounts.backends.LockoutModelBackend"]
+
+# Cache partagé par tous les processus Gunicorn (limites anti-abus, blocages) : table en base par défaut.
+# Une seule fois après déploiement : python manage.py createcachetable
+CACHE_BACKEND = env("CACHE_BACKEND", default="db").strip().lower()
+CACHES = {
+    "default": (
+        {"BACKEND": "django.core.cache.backends.db.DatabaseCache", "LOCATION": "meldrama_cache",
+         "OPTIONS": {"MAX_ENTRIES": 50000, "CULL_FREQUENCY": 4}}
+        if CACHE_BACKEND == "db"
+        else {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+    )
+}
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -119,6 +133,7 @@ REST_FRAMEWORK = {
         "password_reset": "5/hour",
         # Inscriptions par adresse IP (anti-robots) et renvoi du code de confirmation
         "register": env("RATE_REGISTER", default="5/hour"),
+        "register_day": env("RATE_REGISTER_DAY", default="12/day"),
         "verify_resend": env("RATE_VERIFY_RESEND", default="6/hour"),
         # Vues d'épisodes : envoi limité par IP (anti-gonflage)
         "episode_view": env("RATE_EPISODE_VIEW", default="120/hour"),
@@ -167,7 +182,7 @@ PASSWORD_RESET_MAX_ATTEMPTS = env.int("PASSWORD_RESET_MAX_ATTEMPTS", default=5)
 EMAIL_VERIFICATION_REQUIRED = env.bool("EMAIL_VERIFICATION_REQUIRED", default="console" not in EMAIL_BACKEND)
 EMAIL_VERIFICATION_CODE_TTL_MINUTES = env.int("EMAIL_VERIFICATION_CODE_TTL_MINUTES", default=30)
 # Comptes jamais confirmés supprimés après ce délai (commande purge_unverified_accounts, cron).
-UNVERIFIED_ACCOUNT_TTL_HOURS = env.int("UNVERIFIED_ACCOUNT_TTL_HOURS", default=48)
+UNVERIFIED_ACCOUNT_TTL_HOURS = env.int("UNVERIFIED_ACCOUNT_TTL_HOURS", default=24)
 # Domaines d'emails jetables refusés en plus de la liste intégrée (séparés par des virgules).
 BLOCKED_EMAIL_DOMAINS = env.list("BLOCKED_EMAIL_DOMAINS", default=[])
 
@@ -181,7 +196,7 @@ SHIELD_BAN_SECONDS = env.int("SHIELD_BAN_SECONDS", default=3600)
 DJANGO_ADMIN_PATH = env("DJANGO_ADMIN_PATH", default="admin/").strip("/") + "/"
 # Blocage du compte après trop d'échecs de connexion
 LOGIN_MAX_FAILURES = env.int("LOGIN_MAX_FAILURES", default=5)
-LOGIN_LOCK_MINUTES = env.int("LOGIN_LOCK_MINUTES", default=15)
+LOGIN_LOCK_MINUTES = env.int("LOGIN_LOCK_MINUTES", default=30)
 VIDEO_CDN_BASE_URL = env("VIDEO_CDN_BASE_URL", default="").rstrip("/")
 # Django sert lui-même les images envoyées (affiches, bannières) : en développement
 # ou tant qu'aucun stockage S3/CDN n'est branché. Mettre SERVE_MEDIA=False en production avec S3.

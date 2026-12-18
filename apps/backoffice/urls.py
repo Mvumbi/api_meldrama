@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import content_views, pricing_views, views
+from . import content_views, manage_views, pricing_views, views
 
 app_name = "backoffice"
 
@@ -12,7 +12,18 @@ urlpatterns = [
     path("series/", content_views.SeriesCollectionView.as_view(), name="series"),
     path("series/<int:pk>/", content_views.SeriesDetailView.as_view(), name="series-detail"),
     path("series/<int:pk>/episodes/", content_views.EpisodeCollectionView.as_view(), name="series-episodes"),
-    path("categories/", content_views.CategoryListView.as_view(), name="categories"),
+    path("categories/", manage_views.CategoryCreateView.as_view(), name="categories"),
+    path("categories/<int:pk>/", manage_views.CategoryItemView.as_view(), name="category-detail"),
+    path("banners/", manage_views.BannerListView.as_view(), name="banners"),
+    path("banners/<int:pk>/", manage_views.BannerItemView.as_view(), name="banner-detail"),
+    path("settings/", manage_views.PlatformSettingsView.as_view(), name="settings"),
+    path("countries/", manage_views.CountryListView.as_view(), name="countries"),
+    path("countries/<int:pk>/", manage_views.CountryItemView.as_view(), name="country-detail"),
+    path("operators/<int:pk>/", manage_views.OperatorItemView.as_view(), name="operator-detail"),
+    path("subscriptions/", manage_views.SubscriptionListView.as_view(), name="subscriptions"),
+    path("subscriptions/<int:pk>/", manage_views.SubscriptionItemView.as_view(), name="subscription-detail"),
+    path("logs/webhooks/", manage_views.WebhookLogView.as_view(), name="logs-webhooks"),
+    path("logs/provider-calls/", manage_views.ProviderCallLogView.as_view(), name="logs-calls"),
     path("episodes/<int:pk>/", content_views.EpisodeDetailView.as_view(), name="episode-detail"),
     path("episodes/<int:pk>/upload/", content_views.EpisodeUploadView.as_view(), name="episode-upload"),
     path("episodes/<int:pk>/upload-failed/", content_views.EpisodeUploadFailedView.as_view(), name="episode-upload-failed"),
@@ -25,6 +36,7 @@ urlpatterns = [
     path("transactions/export.csv", views.TransactionExportCSVView.as_view(), name="transactions-csv"),
     path("users/", views.UserListView.as_view(), name="users"),
     path("users/<int:pk>/", views.UserDetailView.as_view(), name="user-detail"),
+    path("users/purge-unverified/", views.UnverifiedPurgeView.as_view(), name="users-purge-unverified"),
     path("roles/", views.RoleListView.as_view(), name="roles"),
     path("roles/<int:pk>/", views.RoleDetailView.as_view(), name="role-detail"),
     path("staff/", views.StaffListView.as_view(), name="staff"),

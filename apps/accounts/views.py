@@ -18,7 +18,7 @@ from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from . import lockout
-from .antibot import HONEYPOT_FIELD, RegisterIPThrottle, ResendIPThrottle, honeypot_filled
+from .antibot import HONEYPOT_FIELD, RegisterDailyIPThrottle, RegisterIPThrottle, ResendIPThrottle, honeypot_filled
 from .emails import (
     send_account_exists_notice,
     send_password_changed_notice,
@@ -85,7 +85,7 @@ def _send_verification(user):
 
 
 class RegisterThrottleMixin:
-    throttle_classes = [ScopedRateThrottle, RegisterIPThrottle]
+    throttle_classes = [ScopedRateThrottle, RegisterIPThrottle, RegisterDailyIPThrottle]
     throttle_scope = "auth"
 
 
@@ -146,11 +146,18 @@ class VerifyEmailView(AuthThrottleMixin, generics.GenericAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         email = serializer.validated_data["email"]
+        blocked = lockout.code_blocked("verify", email)
+        if blocked:
+            return _code_blocked_response(blocked)
         user = User.objects.filter(email__iexact=email, is_active=True, email_verified_at__isnull=True).first()
         code = (PasswordResetCode.objects.filter(user=user, purpose=PasswordResetCode.PURPOSE_VERIFY, used_at__isnull=True).first()
                 if user else None)
         if not code or not code.check_code(serializer.validated_data["code"]):
+            blocked = lockout.code_failure("verify", email)
+            if blocked:
+                return _code_blocked_response(blocked)
             return Response({"detail": INVALID_CODE_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
+        lockout.code_success("verify", email)
         now = timezone.now()
         with transaction.atomic():
             code.mark_used()
@@ -178,12 +185,21 @@ class ResendVerificationView(generics.GenericAPIView):
         return Response({"detail": "Si une inscription attend une confirmation pour cette adresse, un nouveau code vient d'y être envoyé."})
 
 
-def _locked_response(seconds):
+LOCKED_HARD_MESSAGE = (
+    "Ce compte est verrouillé après plusieurs tentatives de connexion. Pour le débloquer, utilise "
+    "« Mot de passe oublié » : tu recevras un code par email. Tu peux aussi contacter le support."
+)
+
+
+def _locked_response(kind, seconds=0):
+    """Réponse identique que l'adresse existe ou non (rien n'est révélé)."""
+    if kind == lockout.HARD:
+        return Response({"code": "ACCOUNT_LOCKED_HARD", "detail": LOCKED_HARD_MESSAGE}, status=status.HTTP_403_FORBIDDEN)
     minutes = max(1, -(-seconds // 60))
     response = Response(
         {
             "code": "ACCOUNT_LOCKED",
-            "detail": f"Trop de tentatives de connexion. Réessaie dans {minutes} minute(s).",
+            "detail": f"Trop de tentatives. Par sécurité, réessaie dans {minutes} minute(s).",
             "retry_after": seconds,
         },
         status=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -192,14 +208,20 @@ def _locked_response(seconds):
     return response
 
 
+def _code_blocked_response(seconds):
+    return _locked_response(lockout.TEMP, seconds)
+
+
 class LoginView(AuthThrottleMixin, TokenObtainPairView):
+    """Connexion. Les échecs sont comptés par le backend d'authentification (signal user_login_failed)."""
+
     serializer_class = EmailTokenObtainPairSerializer
 
     def post(self, request, *args, **kwargs):
         email = str(request.data.get("email", "")).strip().lower()
-        remaining = lockout.seconds_remaining(email)
-        if remaining:
-            return _locked_response(remaining)
+        kind, remaining = lockout.status(email)
+        if kind:
+            return _locked_response(kind, remaining)
         try:
             response = super().post(request, *args, **kwargs)
         except EmailNotVerified as exc:
@@ -212,9 +234,9 @@ class LoginView(AuthThrottleMixin, TokenObtainPairView):
                 status=status.HTTP_403_FORBIDDEN,
             )
         except AuthenticationFailed:
-            locked_for = lockout.register_failure(email)
-            if locked_for:
-                return _locked_response(locked_for)
+            kind, remaining = lockout.status(email)
+            if kind:
+                return _locked_response(kind, remaining)
             raise
         lockout.reset(email)
         return response
@@ -265,9 +287,19 @@ class ChangePasswordView(generics.GenericAPIView):
     serializer_class = ChangePasswordSerializer
 
     def post(self, request):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
         user = request.user
+        kind, remaining = lockout.status(user.email)
+        if kind:
+            return _locked_response(kind, remaining)
+        serializer = self.get_serializer(data=request.data)
+        if not serializer.is_valid():
+            if "old_password" in serializer.errors:
+                kind, remaining = lockout.register_failure(user.email, reason="changement de mot de passe")
+                if kind == lockout.HARD:
+                    logout_everywhere(user)  # session peut-être volée : tous les appareils sont déconnectés
+                if kind:
+                    return _locked_response(kind, remaining)
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         with transaction.atomic():
             user.set_password(serializer.validated_data["new_password"])
             user.save(update_fields=["password"])
@@ -318,8 +350,15 @@ class PasswordResetVerifyView(AuthThrottleMixin, generics.GenericAPIView):
     def post(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        _, code = _find_usable_code(serializer.validated_data["email"])
+        email = serializer.validated_data["email"]
+        blocked = lockout.code_blocked("reset", email)
+        if blocked:
+            return _code_blocked_response(blocked)
+        _, code = _find_usable_code(email)
         if not code or not code.check_code(serializer.validated_data["code"]):
+            blocked = lockout.code_failure("reset", email)
+            if blocked:
+                return _code_blocked_response(blocked)
             return Response({"detail": INVALID_CODE_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
         return Response({"detail": "Code valide."})
 
@@ -335,8 +374,14 @@ class PasswordResetConfirmView(AuthThrottleMixin, generics.GenericAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        blocked = lockout.code_blocked("reset", data["email"])
+        if blocked:
+            return _code_blocked_response(blocked)
         user, code = _find_usable_code(data["email"])
         if not code or not code.check_code(data["code"]):
+            blocked = lockout.code_failure("reset", data["email"])
+            if blocked:
+                return _code_blocked_response(blocked)
             return Response({"detail": INVALID_CODE_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
@@ -349,5 +394,8 @@ class PasswordResetConfirmView(AuthThrottleMixin, generics.GenericAPIView):
             user.save(update_fields=["password"])
             code.mark_used()
             logout_everywhere(user)
+            # Le titulaire a prouvé qu'il reçoit les emails du compte : blocage et verrouillage levés.
+            lockout.unlock(user)
+        lockout.code_success("reset", data["email"])
         send_password_changed_notice(user)
         return Response({"detail": "Mot de passe réinitialisé. Tu peux te connecter avec ton nouveau mot de passe."})

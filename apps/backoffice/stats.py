@@ -120,12 +120,17 @@ def revenue_by_currency(qs):
     ]
 
 
+def confirmed_users():
+    return User.objects.filter(Q(email_verified_at__isnull=False) | Q(is_staff=True) | Q(is_superuser=True))
+
+
 def unique_visitors(period: Period) -> int:
     return Visit.objects.filter(day__gte=period.start, day__lte=period.end).values("visitor").distinct().count()
 
 
 def _counts(period: Period):
-    users_new = User.objects.filter(date_joined__gte=period.start_dt, date_joined__lt=period.end_dt).count()
+    # Inscrits = comptes confirmés par email (les robots qui ne confirment jamais ne comptent pas).
+    users_new = confirmed_users().filter(date_joined__gte=period.start_dt, date_joined__lt=period.end_dt).count()
     sales = completed_in(period).count()
     visits = Visit.objects.filter(day__gte=period.start, day__lte=period.end)
     return {
@@ -154,7 +159,7 @@ def overview(period: Period) -> dict:
     main_currency = revenue[0]["currency"] if revenue else "XAF"
 
     signups = _series_from(
-        User.objects.filter(date_joined__gte=period.start_dt, date_joined__lt=period.end_dt)
+        confirmed_users().filter(date_joined__gte=period.start_dt, date_joined__lt=period.end_dt)
         .annotate(bucket=_trunc("date_joined", period)).values("bucket").annotate(total=Count("id")),
         period,
     )

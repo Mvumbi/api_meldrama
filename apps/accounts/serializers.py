@@ -55,9 +55,11 @@ class RegisterSerializer(serializers.Serializer):
         return value
 
     def validate_full_name(self, value):
+        from .antibot import spam_name
+
         value = " ".join(value.split())
-        if any(c in value for c in "<>{}[]\\/@:;=`$"):
-            raise serializers.ValidationError("Nom invalide.")
+        if any(c in value for c in "<>{}[]\\/@:;=`$") or spam_name(value):
+            raise serializers.ValidationError("Nom invalide : saisis ton prénom et ton nom.")
         return value
 
     def validate(self, attrs):

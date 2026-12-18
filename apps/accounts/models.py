@@ -26,6 +26,14 @@ class User(AbstractBaseUser, PermissionsMixin):
     # Adresse confirmée par un code envoyé par email. Sans confirmation : aucun jeton, compte supprimé après 48 h.
     email_verified_at = models.DateTimeField("email vérifié le", null=True, blank=True)
 
+    # Protection contre la force brute (voir lockout.py) : 5 échecs → 30 min de blocage ;
+    # un 2e blocage d'affilée verrouille le compte jusqu'au déblocage (admin ou code « mot de passe oublié »).
+    failed_login_attempts = models.PositiveSmallIntegerField("échecs de connexion", default=0)
+    login_locked_until = models.DateTimeField("bloqué jusqu'au", null=True, blank=True)
+    lockout_count = models.PositiveSmallIntegerField("blocages d'affilée", default=0)
+    locked_at = models.DateTimeField("compte verrouillé le", null=True, blank=True, db_index=True)
+    lock_reason = models.CharField("motif du verrouillage", max_length=200, blank=True)
+
     objects = UserManager()
 
     USERNAME_FIELD = "email"
@@ -48,6 +56,17 @@ class User(AbstractBaseUser, PermissionsMixin):
     @property
     def email_verified(self):
         return self.email_verified_at is not None
+
+    @property
+    def is_locked(self):
+        """Compte verrouillé (déblocage par un admin ou par le code « mot de passe oublié »)."""
+        return self.locked_at is not None
+
+    @property
+    def lock_seconds_remaining(self):
+        if not self.login_locked_until:
+            return 0
+        return max(0, int((self.login_locked_until - timezone.now()).total_seconds()))
 
 
 class PasswordResetCode(models.Model):
