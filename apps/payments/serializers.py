@@ -44,18 +44,22 @@ class CountrySerializer(serializers.ModelSerializer):
         return card_configured()
 
     def get_mobile_money(self, obj):
-        return obj.mobile_money_enabled and any(op.is_active for op in obj.operators.all())
+        from .services import mobile_money_operators
+
+        return obj.mobile_money_enabled and bool(mobile_money_operators(obj))
 
     def get_operators(self, obj):
+        from .services import mobile_money_operators
+
         if not obj.mobile_money_enabled:
             return []
-        ops = [op for op in obj.operators.all() if op.is_active]
-        return OperatorSerializer(ops, many=True, context=self.context).data
+        # Seuls les opérateurs réellement payables chez le prestataire Mobile Money (Reeserva).
+        return OperatorSerializer(mobile_money_operators(obj), many=True, context=self.context).data
 
 
 class CheckoutSerializer(serializers.Serializer):
     plan = serializers.SlugRelatedField(slug_field="code", queryset=Plan.objects.filter(is_active=True))
-    # Mobile Money ou carte bancaire (page sécurisée du prestataire choisi dans le .env).
+    # Mobile Money (Reeserva) ou carte bancaire (page sécurisée MaishaPay).
     method = serializers.ChoiceField(choices=[c for c, _ in Transaction.METHOD_CHOICES], required=False)
     card_provider = serializers.ChoiceField(choices=list(maishapay.CARD_PROVIDERS), required=False)
     # Nom du titulaire, tel qu'écrit sur la carte (transmis à MaishaPay, jamais de numéro de carte).
@@ -80,9 +84,6 @@ class CheckoutSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         if attrs.get("method") == Transaction.METHOD_CARD:
-            if settings.CARD_PROVIDER != maishapay.PROVIDER:
-                # GeniusPay : carte et titulaire se saisissent sur sa page sécurisée, rien à demander ici.
-                return attrs
             # MaishaPay : type de carte et nom du titulaire demandés dans l'app.
             errors = {}
             if not attrs.get("card_provider"):
@@ -94,9 +95,17 @@ class CheckoutSerializer(serializers.Serializer):
             if errors:
                 raise serializers.ValidationError(errors)
             return attrs
-        # L'opérateur et le numéro se choisissent sur la page sécurisée Monerails : seul le pays est requis.
         if not attrs.get("country"):
             raise serializers.ValidationError({"country": "Choisis ton pays."})
+        # Reeserva : opérateur et numéro choisis dans l'app (avec Monerails, sur sa page sécurisée).
+        if settings.MOBILE_MONEY_PROVIDER != "monerails":
+            errors = {}
+            if not attrs.get("operator"):
+                errors["operator"] = "Choisis ton opérateur Mobile Money."
+            if not attrs.get("phone"):
+                errors["phone"] = "Saisis ton numéro Mobile Money."
+            if errors:
+                raise serializers.ValidationError(errors)
         return attrs
 
 
@@ -110,6 +119,10 @@ def transaction_payload(tx, subscription=None):
         "amount_usd": float(tx.amount_usd) if tx.amount_usd is not None else None,
         "plan": tx.plan.code,
         "redirect_url": tx.checkout_url or None,
+        # "ussd" : le client valide sur son téléphone (aucune page à ouvrir) ; "redirect" : page sécurisée.
+        "flow": "ussd" if tx.gateway == "reeserva" else "redirect",
+        "phone": tx.masked_phone if tx.gateway == "reeserva" else None,
+        "operator": tx.operator.name if tx.gateway == "reeserva" and tx.operator_id else None,
         "subscription": subscription,
-        "sandbox": (tx.environment in ("test", "sandbox")) if tx.environment else not str(settings.MONERAILS_API_KEY).startswith("mr_live_"),
+        "sandbox": tx.environment in ("test", "sandbox"),
     }

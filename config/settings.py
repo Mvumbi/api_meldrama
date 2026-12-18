@@ -217,23 +217,20 @@ MONERAILS_API_KEY = env("MONERAILS_API_KEY", default="")
 MONERAILS_WEBHOOK_SECRET = env("MONERAILS_WEBHOOK_SECRET", default="")
 MONERAILS_TIMEOUT = env.int("MONERAILS_TIMEOUT", default=20)
 
-# Prestataire du Mobile Money : "geniuspay" (par défaut) ou "monerails"
-MOBILE_MONEY_PROVIDER = env("MOBILE_MONEY_PROVIDER", default="geniuspay").strip().lower()
-# Devise débitée en Mobile Money via GeniusPay (GeniusPay convertit lui-même les autres devises).
-GENIUSPAY_MOBILE_MONEY_CURRENCY = env("GENIUSPAY_MOBILE_MONEY_CURRENCY", default="XOF")
+# Prestataire du Mobile Money : "reeserva" (par défaut) ou "monerails"
+MOBILE_MONEY_PROVIDER = env("MOBILE_MONEY_PROVIDER", default="reeserva").strip().lower()
 
-# Prestataire du paiement par carte : "geniuspay" (par défaut) ou "maishapay"
-CARD_PROVIDER = env("CARD_PROVIDER", default="geniuspay").strip().lower()
-
-# GeniusPay — paiement par carte bancaire (page sécurisée GeniusPay, montant en F CFA XOF)
-GENIUSPAY_BASE_URL = env("GENIUSPAY_BASE_URL", default="https://geniuspay.ci/api/v1/merchant")
-GENIUSPAY_API_KEY = env("GENIUSPAY_API_KEY", default="")
-GENIUSPAY_API_SECRET = env("GENIUSPAY_API_SECRET", default="")
-GENIUSPAY_WEBHOOK_SECRET = env("GENIUSPAY_WEBHOOK_SECRET", default="")
-GENIUSPAY_TIMEOUT = env.int("GENIUSPAY_TIMEOUT", default=20)
-GENIUSPAY_WEBHOOK_TOLERANCE = env.int("GENIUSPAY_WEBHOOK_TOLERANCE", default=300)  # secondes
-GENIUSPAY_CARD_PAYMENT_METHOD = env("GENIUSPAY_CARD_PAYMENT_METHOD", default="card")
-GENIUSPAY_CARD_CURRENCY = env("GENIUSPAY_CARD_CURRENCY", default="XOF")
+# Reeserva — Mobile Money par push USSD (https://reeserva.com/en/docs). Clé rsk_live_… ou rsk_test_….
+REESERVA_BASE_URL = env("REESERVA_BASE_URL", default="https://reeserva.com/api/v1")
+REESERVA_API_KEY = env("REESERVA_API_KEY", default="")
+# Secret de signature des webhooks (tableau de bord Reeserva › Webhooks), jamais affiché ailleurs.
+REESERVA_WEBHOOK_SECRET = env("REESERVA_WEBHOOK_SECRET", default="")
+REESERVA_TIMEOUT = env.int("REESERVA_TIMEOUT", default=25)
+REESERVA_WEBHOOK_TOLERANCE = env.int("REESERVA_WEBHOOK_TOLERANCE", default=300)  # secondes
+# Nom du champ téléphone envoyé à /payments/collect (la documentation cite les deux).
+REESERVA_PHONE_FIELDS = [f.strip() for f in env("REESERVA_PHONE_FIELDS", default="phone_number,payerPhone").split(",") if f.strip()]
+# Facultatif : adresse de notification par paiement (en plus du webhook global du compte).
+REESERVA_NOTIFY_URL = env("REESERVA_NOTIFY_URL", default="")
 
 # MaishaPay — paiement par carte bancaire (page hébergée CyberSource, montant en dollars)
 MAISHAPAY_BASE_URL = env("MAISHAPAY_BASE_URL", default="https://marchand.maishapay.online/api")
@@ -243,7 +240,7 @@ MAISHAPAY_GATEWAY_MODE = env("MAISHAPAY_GATEWAY_MODE", default="0")  # 0 = bac �
 MAISHAPAY_TIMEOUT = env.int("MAISHAPAY_TIMEOUT", default=25)
 # Adresse publique de l'API où MaishaPay renvoie le client après la carte (la référence y est ajoutée).
 MAISHAPAY_CALLBACK_URL = env("MAISHAPAY_CALLBACK_URL", default="")
-# Durée de validité de la page de paiement Monerails (minutes, 5 au minimum).
+# Délai maximal d'un paiement en attente (minutes, 5 au minimum).
 PAYMENT_PENDING_MINUTES = max(5, env.int("PAYMENT_PENDING_MINUTES", default=60))
 PAYMENT_MAX_OPEN_PER_USER = env.int("PAYMENT_MAX_OPEN_PER_USER", default=3)
 PAYMENT_MAX_PER_DAY = env.int("PAYMENT_MAX_PER_DAY", default=15)
