@@ -136,8 +136,10 @@ class CatalogAccessTests(APITestCase):
         slugs = [s["slug"] for s in res.data["results"]]
         self.assertNotIn(self.series.slug, slugs)  # déjà commencée
         self.assertEqual(slugs[0], romance2.slug)   # même catégorie que l'historique
-        bad = self.client.get(reverse("catalog-recommendations"), {"watched": "<script>,../x"})
-        self.assertEqual(bad.status_code, 200)
+        bad = self.client.get(reverse("catalog-recommendations"), {"watched": "zz,../x,@@"})
+        self.assertEqual(bad.status_code, 200)  # valeurs inconnues : ignorées
+        attack = self.client.get(reverse("catalog-recommendations"), {"watched": "<script>,../x"})
+        self.assertEqual(attack.status_code, 400)  # tentative d'injection : refusée par le bouclier
 
     def test_unpublished_series_hidden(self):
         self.series.is_published = False

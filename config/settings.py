@@ -86,6 +86,8 @@ DATABASES = {
 }
 
 AUTH_USER_MODEL = "accounts.User"
+# Appareils connectés en même temps par compte (0 = illimité) : un abonnement ne se partage pas.
+MAX_ACTIVE_SESSIONS = env.int("MAX_ACTIVE_SESSIONS", default=3)
 # Refuse les comptes bloqués/verrouillés et compte les échecs de connexion (site, application, admin Django).
 AUTHENTICATION_BACKENDS = ["apps.accounts.backends.LockoutModelBackend"]
 

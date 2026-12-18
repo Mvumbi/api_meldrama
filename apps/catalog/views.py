@@ -145,10 +145,10 @@ class SeriesListView(generics.ListAPIView):
             .filter(episodes_count__gt=0)
             .prefetch_related("categories")
         )
-        category = self.request.query_params.get("category")
+        category = (self.request.query_params.get("category") or "")[:80]
         if category:
             qs = qs.filter(categories__slug=category, categories__is_active=True)
-        search = self.request.query_params.get("search")
+        search = " ".join((self.request.query_params.get("search") or "").split())[:100]
         if search:
             qs = qs.filter(Q(title__icontains=search) | Q(synopsis__icontains=search))
         return qs.distinct().order_by("-created_at")

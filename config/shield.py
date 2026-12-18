@@ -9,6 +9,10 @@ Les robots qui « scannent » un serveur cherchent toujours les mêmes adresses 
 - Les adresses locales ou privées (Nginx, serveur Nuxt) ne sont jamais bloquées, pour ne pas couper
   tout le monde si l'IP réelle n'est pas transmise (vérifier NUM_PROXIES derrière Nginx).
 
+Injections (SQL, scripts, Log4Shell…) dans l'adresse ou les paramètres : refusées (400 vide) et comptées
+comme des fautes. C'est une barrière de plus : toutes les requêtes en base passent déjà par l'ORM de
+Django, qui sépare toujours les données de la requête SQL (aucune requête SQL écrite à la main).
+
 Le compteur vit dans le cache Django : avec plusieurs processus Gunicorn, un cache partagé
 (Redis ou base de données) rend le blocage commun à tous.
 """
@@ -17,6 +21,7 @@ import hashlib
 import ipaddress
 import logging
 import re
+from urllib.parse import unquote_plus
 
 from django.conf import settings
 from django.core.cache import cache
@@ -38,6 +43,44 @@ SCAN_PATTERNS = re.compile(
     )""",
     re.IGNORECASE | re.VERBOSE,
 )
+
+
+# Signatures d'attaques dans l'adresse ou les paramètres (jamais dans le corps : un mot de passe peut tout contenir).
+INJECTION_PATTERNS = re.compile(
+    r"""(
+        \bunion\b[\s\S]{0,40}\bselect\b
+      | \bselect\b[\s\S]{0,80}\b(information_schema|pg_catalog|pg_user|sqlite_master|mysql\.user)\b
+      | \b(pg_sleep|sleep|benchmark)\s*\(\s*\d | \bwaitfor\s+delay\b
+      | ['"`]\s*(or|and)\s+['"`]?\w+['"`]?\s*(=|like)\s*['"`]?\w+
+      | ;\s*(drop|delete|insert|update|alter|truncate|create|exec)\s
+      | \bxp_cmdshell\b | \bload_file\s*\( | \binto\s+(out|dump)file\b
+      | <\s*script | javascript\s*: | \bon(error|load)\s*=
+      | \$\{\s*jndi\s*: | \x00
+    )""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def is_injection(request) -> bool:
+    raw = f"{request.path}?{request.META.get('QUERY_STRING', '')}"
+    try:
+        decoded = unquote_plus(unquote_plus(raw))
+    except Exception:
+        return True
+    return bool(INJECTION_PATTERNS.search(decoded))
+
+
+def _strike(ip: str):
+    strikes_key = _key("strikes", ip)
+    cache.add(strikes_key, 0, timeout=settings.SHIELD_WINDOW_SECONDS)
+    try:
+        strikes = cache.incr(strikes_key)
+    except ValueError:
+        strikes = 1
+        cache.set(strikes_key, 1, timeout=settings.SHIELD_WINDOW_SECONDS)
+    if strikes >= settings.SHIELD_MAX_STRIKES:
+        cache.set(_key("ban", ip), 1, timeout=settings.SHIELD_BAN_SECONDS)
+        logger.warning("Bouclier : IP %s bloquée après %s essais suspects", ip, strikes)
 
 
 def _ip(request) -> str:
@@ -87,17 +130,14 @@ class ScannerShieldMiddleware:
 
         if is_scan(request.path):
             if not protected:
-                strikes_key = _key("strikes", ip)
-                cache.add(strikes_key, 0, timeout=settings.SHIELD_WINDOW_SECONDS)
-                try:
-                    strikes = cache.incr(strikes_key)
-                except ValueError:
-                    strikes = 1
-                    cache.set(strikes_key, 1, timeout=settings.SHIELD_WINDOW_SECONDS)
-                if strikes >= settings.SHIELD_MAX_STRIKES:
-                    cache.set(_key("ban", ip), 1, timeout=settings.SHIELD_BAN_SECONDS)
-                    logger.warning("Bouclier : IP %s bloquée après %s essais de scan", ip, strikes)
+                _strike(ip)
             return empty(404)
+
+        if is_injection(request):
+            logger.warning("Bouclier : tentative d'injection refusée depuis %s sur %s", ip, request.path[:120])
+            if not protected:
+                _strike(ip)
+            return empty(400)
 
         response = self.get_response(request)
         # Ne rien révéler de la technologie du serveur.

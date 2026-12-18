@@ -11,7 +11,10 @@ User = get_user_model()
 
 
 def tokens_for(user):
+    from .sessions import enforce_session_limit
+
     refresh = RefreshToken.for_user(user)
+    enforce_session_limit(user)  # au-delà de la limite, les appareils les plus anciens sont déconnectés
     return {"refresh": str(refresh), "access": str(refresh.access_token)}
 
 
@@ -94,10 +97,18 @@ class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
         attrs[self.username_field] = attrs.get(self.username_field, "").strip().lower()
         previous_login = User.objects.filter(email__iexact=attrs[self.username_field]).values_list("last_login", flat=True).first()
         data = super().validate(attrs)
+        from .sessions import active_sessions, enforce_session_limit
+
         if settings.EMAIL_VERIFICATION_REQUIRED and self.user.email_verified_at is None:
-            # Pas de jetons : on annule la « connexion » enregistrée par SimpleJWT.
+            # Pas de jetons : on annule la « connexion » enregistrée par SimpleJWT et le jeton créé.
             User.objects.filter(pk=self.user.pk).update(last_login=previous_login)
+            from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
+
+            newest = active_sessions(self.user).first()
+            if newest:
+                BlacklistedToken.objects.get_or_create(token=newest)
             raise EmailNotVerified(self.user)
+        enforce_session_limit(self.user)  # au-delà de la limite, les appareils les plus anciens sont déconnectés
         data["user"] = UserSerializer(self.user).data
         return data
 
