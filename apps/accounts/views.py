@@ -17,7 +17,7 @@ from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, Ou
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from . import lockout
+from . import google_auth, lockout
 from .antibot import HONEYPOT_FIELD, RegisterDailyIPThrottle, RegisterIPThrottle, ResendIPThrottle, honeypot_filled
 from .emails import (
     send_account_exists_notice,
@@ -25,10 +25,11 @@ from .emails import (
     send_password_reset_code,
     send_verification_code,
 )
-from .models import PasswordResetCode
+from .models import PasswordResetCode, SocialAccount
 from .serializers import (
     ChangePasswordSerializer,
     EmailTokenObtainPairSerializer,
+    GoogleAuthSerializer,
     LogoutSerializer,
     PasswordResetConfirmSerializer,
     PasswordResetRequestSerializer,
@@ -242,6 +243,89 @@ class LoginView(AuthThrottleMixin, TokenObtainPairView):
         return response
 
 
+GOOGLE_FAILED_MESSAGE = "La connexion avec Google n'a pas abouti. Réessaie."
+
+
+class GoogleAuthView(AuthThrottleMixin, generics.GenericAPIView):
+    """Connexion ou inscription avec Google.
+
+    Le jeton d'identité est vérifié ici (signature, destinataire, expiration, email confirmé).
+    - Compte Google déjà relié : connexion.
+    - Email déjà inscrit : le compte Google lui est relié. Si l'adresse n'avait jamais été confirmée,
+      l'ancien mot de passe est supprimé (il a pu être choisi par quelqu'un d'autre) et les sessions fermées.
+    - Email inconnu : compte créé, adresse confirmée, sans mot de passe (« Mot de passe oublié » pour en définir un).
+    Un compte verrouillé ou désactivé reste refusé, comme pour la connexion classique.
+    """
+
+    serializer_class = GoogleAuthSerializer
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        if not google_auth.enabled():
+            return Response({"detail": "La connexion avec Google n'est pas encore disponible."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        serializer = self.get_serializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"detail": GOOGLE_FAILED_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            info = google_auth.verify_id_token(serializer.validated_data["credential"])
+        except google_auth.GoogleTokenError as exc:
+            logger.warning("Connexion Google refusée : %s", exc)
+            return Response({"detail": GOOGLE_FAILED_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
+
+        now = timezone.now()
+        created = False
+        with transaction.atomic():
+            social = (SocialAccount.objects.select_for_update().select_related("user")
+                      .filter(provider=SocialAccount.PROVIDER_GOOGLE, uid=info["sub"]).first())
+            if social:
+                user = social.user
+            else:
+                user = User.objects.select_for_update().filter(email__iexact=info["email"]).first()
+                if user is not None and (not user.is_active or user.is_locked):
+                    return self._refused(user)  # rien n'est relié à un compte désactivé ou verrouillé
+                if user is None:
+                    user = User(email=info["email"], full_name=info["name"], email_verified_at=now)
+                    user.set_unusable_password()
+                    user.save()
+                    created = True
+                elif user.email_verified_at is None and not (user.is_staff or user.is_superuser):
+                    # Inscription jamais confirmée : Google prouve que la personne possède l'adresse.
+                    user.set_unusable_password()
+                    user.email_verified_at = now
+                    if not user.full_name:
+                        user.full_name = info["name"]
+                    user.save(update_fields=["password", "email_verified_at", "full_name"])
+                    logout_everywhere(user)
+                elif user.email_verified_at is None:
+                    user.email_verified_at = now
+                    user.save(update_fields=["email_verified_at"])
+                social = SocialAccount.objects.create(
+                    user=user, provider=SocialAccount.PROVIDER_GOOGLE, uid=info["sub"], email=info["email"],
+                )
+
+        if not user.is_active or user.is_locked:
+            return self._refused(user)
+
+        SocialAccount.objects.filter(pk=social.pk).update(last_login_at=now, email=info["email"])
+        User.objects.filter(pk=user.pk).update(last_login=now)
+        # Identité prouvée par Google : les échecs de mot de passe en cours sont effacés.
+        lockout.reset(user.email)
+        user.refresh_from_db()
+        logger.info("Connexion Google réussie (utilisateur %s, nouveau=%s)", user.pk, created)
+        return Response(
+            {**tokens_for(user), "user": UserSerializer(user).data, "created": created},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+    @staticmethod
+    def _refused(user):
+        if user.is_locked:
+            return _locked_response(lockout.HARD)
+        return Response({"detail": "Ce compte est désactivé. Contacte le support."}, status=status.HTTP_403_FORBIDDEN)
+
+
 class RefreshView(AuthThrottleMixin, TokenRefreshView):
     """Renouvelle les jetons et met à jour la « dernière connexion » (au plus une fois par heure)."""
 
@@ -291,6 +375,13 @@ class ChangePasswordView(generics.GenericAPIView):
         kind, remaining = lockout.status(user.email)
         if kind:
             return _locked_response(kind, remaining)
+        if not user.has_usable_password():
+            # Compte créé avec Google : pas d'ancien mot de passe à vérifier (et aucun échec compté).
+            return Response(
+                {"code": "NO_PASSWORD", "detail": "Ton compte utilise Google. Pour définir un mot de passe, "
+                 "utilise « Mot de passe oublié » depuis la page de connexion."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         serializer = self.get_serializer(data=request.data)
         if not serializer.is_valid():
             if "old_password" in serializer.errors:

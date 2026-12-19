@@ -131,3 +131,29 @@ class PasswordResetCode(models.Model):
     def mark_used(self):
         self.used_at = timezone.now()
         self.save(update_fields=["used_at"])
+
+
+class SocialAccount(models.Model):
+    """Compte externe (Google…) relié à un utilisateur MelDrama.
+
+    L'identifiant [uid] est celui que le fournisseur garantit stable (« sub » chez Google) :
+    c'est lui, et non l'email, qui retrouve le compte aux connexions suivantes.
+    """
+
+    PROVIDER_GOOGLE = "google"
+    PROVIDER_CHOICES = [(PROVIDER_GOOGLE, "Google")]
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="social_accounts")
+    provider = models.CharField("fournisseur", max_length=20, choices=PROVIDER_CHOICES)
+    uid = models.CharField("identifiant chez le fournisseur", max_length=255)
+    email = models.EmailField("email chez le fournisseur", blank=True)
+    created_at = models.DateTimeField("relié le", auto_now_add=True)
+    last_login_at = models.DateTimeField("dernière connexion", null=True, blank=True)
+
+    class Meta:
+        verbose_name = "compte relié"
+        verbose_name_plural = "comptes reliés"
+        constraints = [models.UniqueConstraint(fields=["provider", "uid"], name="unique_social_account")]
+
+    def __str__(self):
+        return f"{self.get_provider_display()} · {self.email or self.uid}"

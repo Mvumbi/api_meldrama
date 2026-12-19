@@ -5,3 +5,5 @@ django-environ>=0.12,<0.13
 Pillow>=11.0
 psycopg[binary]>=3.2
 reportlab>=4.2
+# Vérification des jetons « Continuer avec Google »
+google-auth>=2.30,<3

@@ -342,6 +342,7 @@ class UserListView(AdminAPIView):
             last_city=_latest_visit("city"),
             last_device=_latest_visit("device_type"),
             last_visit=Subquery(Visit.objects.filter(user=OuterRef("pk")).order_by("-last_seen").values("last_seen")[:1]),
+            via_google=_via_google(),
         ).select_related("staff_profile__role")
         search = (request.query_params.get("search") or "").strip()[:100]
         if search:
@@ -361,6 +362,8 @@ class UserListView(AdminAPIView):
             qs = qs.filter(email_verified_at__isnull=True)
         elif flt == "locked":
             qs = qs.filter(Q(locked_at__isnull=False) | Q(login_locked_until__gt=now))
+        elif flt == "google":
+            qs = qs.filter(via_google=True)
         country = (request.query_params.get("country") or "").upper()
         if len(country) == 2 and country.isalpha():
             qs = qs.filter(last_country=country)
@@ -372,6 +375,13 @@ class UserListView(AdminAPIView):
         ordering = {"recent": "-date_joined", "oldest": "date_joined", "login": "-last_login",
                     "purchases": "-purchases"}.get(request.query_params.get("ordering"), "-date_joined")
         return self.paginate(request, qs.order_by(ordering, "-pk"), _user_row)
+
+
+def _via_google():
+    """Annotation : le compte est-il relié à Google (« Continuer avec Google ») ?"""
+    from apps.accounts.models import SocialAccount
+
+    return Exists(SocialAccount.objects.filter(user=OuterRef("pk"), provider=SocialAccount.PROVIDER_GOOGLE))
 
 
 def _security(u):
@@ -402,6 +412,7 @@ def _user_row(u):
         "country_code": getattr(u, "last_country", "") or "", "city": getattr(u, "last_city", "") or "",
         "device_type": getattr(u, "last_device", "") or "",
         "role": "Super administrateur" if u.is_superuser else (member.role.name if member else ""),
+        "auth_providers": ["google"] if getattr(u, "via_google", False) else [],
     }
 
 
@@ -411,6 +422,7 @@ class UserDetailView(AdminAPIView):
     def get(self, request, pk):
         u = get_object_or_404(User.objects.select_related("staff_profile__role").annotate(
             last_visit=Subquery(Visit.objects.filter(user=OuterRef("pk")).order_by("-last_seen").values("last_seen")[:1]),
+            via_google=_via_google(),
         ), pk=pk)
         now = timezone.now()
         subs = Subscription.objects.filter(user=u).select_related("plan").order_by("-start_at")[:20]
@@ -432,6 +444,7 @@ class UserDetailView(AdminAPIView):
             for v in visits
         ]
         data["series_started"] = WatchProgress.objects.filter(user=u).count()
+        data["has_password"] = u.has_usable_password()
         return Response(data)
 
     def patch(self, request, pk):

@@ -4,7 +4,7 @@ from django.contrib.auth.forms import UserChangeForm, UserCreationForm
 from django.utils import timezone
 
 from . import lockout
-from .models import PasswordResetCode, User
+from .models import PasswordResetCode, SocialAccount, User
 
 
 class LockFilter(admin.SimpleListFilter):
@@ -36,8 +36,21 @@ class MelUserChangeForm(UserChangeForm):
         fields = "__all__"
 
 
+class SocialAccountInline(admin.TabularInline):
+    model = SocialAccount
+    extra = 0
+    can_delete = True
+    fields = ["provider", "email", "uid", "created_at", "last_login_at"]
+    readonly_fields = ["provider", "email", "uid", "created_at", "last_login_at"]
+    verbose_name = "compte relié (Google…)"
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(User)
 class UserAdmin(BaseUserAdmin):
+    inlines = [SocialAccountInline]
     form = MelUserChangeForm
     add_form = MelUserCreationForm
     ordering = ["-date_joined"]

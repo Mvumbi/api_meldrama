@@ -21,11 +21,26 @@ def tokens_for(user):
 class UserSerializer(serializers.ModelSerializer):
     subscription = serializers.SerializerMethodField()
     has_dashboard = serializers.SerializerMethodField()
+    has_password = serializers.SerializerMethodField()
+    auth_providers = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ["id", "email", "full_name", "phone", "date_joined", "subscription", "has_dashboard"]
-        read_only_fields = ["id", "email", "date_joined", "subscription", "has_dashboard"]
+        fields = [
+            "id", "email", "full_name", "phone", "date_joined", "subscription", "has_dashboard",
+            "has_password", "auth_providers",
+        ]
+        read_only_fields = [
+            "id", "email", "date_joined", "subscription", "has_dashboard", "has_password", "auth_providers",
+        ]
+
+    def get_has_password(self, user):
+        """Faux pour un compte créé avec Google : « Mot de passe oublié » permet d'en définir un."""
+        return user.has_usable_password()
+
+    def get_auth_providers(self, user):
+        """Comptes externes reliés (ex. ["google"])."""
+        return sorted({acc.provider for acc in user.social_accounts.all()})
 
     def get_has_dashboard(self, user):
         """Vrai pour les membres de l'équipe : le site affiche alors le lien « Tableau de bord »."""
@@ -163,3 +178,8 @@ class PasswordResetVerifySerializer(serializers.Serializer):
 
 class PasswordResetConfirmSerializer(PasswordResetVerifySerializer):
     new_password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+
+class GoogleAuthSerializer(serializers.Serializer):
+    # Jeton d'identité renvoyé par Google au site ou à l'application (JWT signé par Google).
+    credential = serializers.CharField(max_length=4096, trim_whitespace=True)

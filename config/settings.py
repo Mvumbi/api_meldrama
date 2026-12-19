@@ -199,6 +199,10 @@ DJANGO_ADMIN_PATH = env("DJANGO_ADMIN_PATH", default="admin/").strip("/") + "/"
 # Blocage du compte après trop d'échecs de connexion
 LOGIN_MAX_FAILURES = env.int("LOGIN_MAX_FAILURES", default=5)
 LOGIN_LOCK_MINUTES = env.int("LOGIN_LOCK_MINUTES", default=30)
+
+# Connexion avec Google : identifiants client OAuth (publics) du site, d'Android et d'iOS,
+# séparés par des virgules. Vide = bouton Google désactivé (l'API répond 503).
+GOOGLE_CLIENT_IDS = env.list("GOOGLE_CLIENT_IDS", default=[])
 VIDEO_CDN_BASE_URL = env("VIDEO_CDN_BASE_URL", default="").rstrip("/")
 # Django sert lui-même les images envoyées (affiches, bannières) : en développement
 # ou tant qu'aucun stockage S3/CDN n'est branché. Mettre SERVE_MEDIA=False en production avec S3.
