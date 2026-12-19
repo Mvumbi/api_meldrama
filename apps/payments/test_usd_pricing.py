@@ -99,5 +99,6 @@ class PricingAdminTests(APITestCase):
     def test_cannot_disable_every_plan(self):
         self.client.force_authenticate(self.boss)
         self.client.patch(reverse("backoffice:pricing-plan", args=["weekly"]), {"is_active": False}, format="json")
+        self.client.patch(reverse("backoffice:pricing-plan", args=["yearly"]), {"is_active": False}, format="json")
         res = self.client.patch(reverse("backoffice:pricing-plan", args=["monthly"]), {"is_active": False}, format="json")
         self.assertEqual(res.status_code, 400)

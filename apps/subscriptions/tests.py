@@ -19,7 +19,7 @@ class SubscriptionTests(APITestCase):
     def test_default_plans_exist(self):
         res = self.client.get(reverse("subscription-plans"))
         self.assertEqual(res.status_code, 200)
-        self.assertEqual([(p["code"], p["price"]) for p in res.data], [("weekly", 500), ("monthly", 1500)])
+        self.assertEqual([(p["code"], p["price"]) for p in res.data], [("weekly", 500), ("monthly", 1500), ("yearly", 30500)])
 
     def test_renewal_before_expiry_stacks_days(self):
         first = grant_subscription(self.user, self.weekly)

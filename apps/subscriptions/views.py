@@ -3,7 +3,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import Plan, PricingSettings
-from .pricing import plan_payload
+from .pricing import plans_payload
 from .services import subscription_status
 
 
@@ -14,7 +14,7 @@ class PlanListView(APIView):
 
     def get(self, request):
         pricing = PricingSettings.load()
-        return Response([plan_payload(p, pricing) for p in Plan.objects.filter(is_active=True)])
+        return Response(plans_payload(Plan.objects.filter(is_active=True), pricing))
 
 
 class MySubscriptionView(APIView):

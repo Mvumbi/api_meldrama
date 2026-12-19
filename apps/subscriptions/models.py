@@ -59,7 +59,8 @@ class PricingSettings(models.Model):
 class Plan(models.Model):
     WEEKLY = "weekly"
     MONTHLY = "monthly"
-    CODE_CHOICES = [(WEEKLY, "Hebdomadaire"), (MONTHLY, "Mensuel")]
+    YEARLY = "yearly"
+    CODE_CHOICES = [(WEEKLY, "Hebdomadaire"), (MONTHLY, "Mensuel"), (YEARLY, "Annuel")]
 
     code = models.CharField("code", max_length=20, choices=CODE_CHOICES, unique=True)
     name = models.CharField("nom affiché", max_length=60)
