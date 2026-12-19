@@ -16,7 +16,7 @@ PERMISSIONS = [
     ("payments.manage", "Gérer les pays et opérateurs Mobile Money, voir les journaux des prestataires", "Ventes"),
     ("users.view", "Voir les utilisateurs inscrits", "Utilisateurs"),
     ("subscriptions.manage", "Offrir ou retirer l'accès Premium à un utilisateur", "Utilisateurs"),
-    ("users.manage", "Activer, désactiver, débloquer ou verrouiller des comptes, supprimer les inscriptions robots", "Utilisateurs"),
+    ("users.manage", "Créer, modifier, supprimer, activer, débloquer ou verrouiller des comptes clients", "Utilisateurs"),
     ("staff.manage", "Créer des membres de l'équipe et leur attribuer un rôle", "Équipe"),
     ("roles.manage", "Créer, modifier et supprimer des rôles", "Équipe"),
     ("audit.view", "Voir le journal des actions de l'équipe", "Équipe"),

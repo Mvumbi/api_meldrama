@@ -331,7 +331,26 @@ def _latest_visit(field):
 
 
 class UserListView(AdminAPIView):
-    required_permission = "users.view"
+    required_permission = {"GET": "users.view", "POST": "users.manage"}
+
+    def post(self, request):
+        """Création d'un compte client depuis le tableau de bord (jamais un membre de l'équipe : page Équipe)."""
+        data, errors = _clean_user_input(request.data, creating=True)
+        if errors:
+            return Response(errors, status=400)
+        with db_transaction.atomic():
+            u = User(email=data["email"], full_name=data.get("full_name", ""), phone=data.get("phone", ""),
+                     is_active=data.get("is_active", True))
+            u.email_verified_at = timezone.now() if data.get("email_verified", True) else None
+            if data.get("password"):
+                u.set_password(data["password"])
+            else:
+                u.set_unusable_password()  # la personne définit son mot de passe avec « Mot de passe oublié »
+            u.save()
+        log_action(request, "user.create", u, {
+            "with_password": bool(data.get("password")), "email_verified": u.email_verified_at is not None,
+        })
+        return Response(_user_row(u), status=201)
 
     def get(self, request):
         now = timezone.now()
@@ -377,6 +396,61 @@ class UserListView(AdminAPIView):
         return self.paginate(request, qs.order_by(ordering, "-pk"), _user_row)
 
 
+USER_EDITABLE = ("email", "full_name", "phone", "email_verified", "is_active", "password")
+
+
+def _clean_user_input(payload, creating=False, user=None):
+    """Valide les champs d'un compte saisis dans le tableau de bord. Renvoie (données propres, erreurs)."""
+    from rest_framework import serializers as drf_serializers
+
+    from apps.accounts.validators import clean_full_name, normalize_phone
+
+    data, errors = {}, {}
+    if not isinstance(payload, dict):
+        return {}, {"detail": "Données invalides."}
+    if creating or "email" in payload:
+        email = str(payload.get("email") or "").strip().lower()[:254]
+        try:
+            validate_email(email)
+        except DjangoValidationError:
+            errors["email"] = "Adresse email invalide."
+        else:
+            taken = User.objects.filter(email__iexact=email)
+            if user is not None:
+                taken = taken.exclude(pk=user.pk)
+            if taken.exists():
+                errors["email"] = "Un compte existe déjà avec cette adresse email."
+            data["email"] = email
+    for field, cleaner in (("full_name", clean_full_name), ("phone", normalize_phone)):
+        if field in payload:
+            try:
+                data[field] = cleaner(payload.get(field))
+            except drf_serializers.ValidationError as exc:
+                errors[field] = str(exc.detail[0]) if isinstance(exc.detail, list) else str(exc.detail)
+    for field in ("email_verified", "is_active"):
+        if field in payload:
+            if not isinstance(payload[field], bool):
+                errors[field] = "Valeur invalide."
+            else:
+                data[field] = payload[field]
+    password = payload.get("password")
+    if password not in (None, ""):
+        if not isinstance(password, str) or len(password) > 128:
+            errors["password"] = "Mot de passe invalide."
+        else:
+            candidate = user or User(email=data.get("email", ""), full_name=data.get("full_name", ""))
+            try:
+                validate_password(password, user=candidate)
+                data["password"] = password
+            except DjangoValidationError as exc:
+                errors["password"] = " ".join(exc.messages)
+    return data, errors
+
+
+def _team_account(u):
+    return u.is_superuser or u.is_staff or StaffMember.objects.filter(user=u).exists()
+
+
 def _via_google():
     """Annotation : le compte est-il relié à Google (« Continuer avec Google ») ?"""
     from apps.accounts.models import SocialAccount
@@ -417,7 +491,7 @@ def _user_row(u):
 
 
 class UserDetailView(AdminAPIView):
-    required_permission = {"GET": "users.view", "PATCH": "users.manage"}
+    required_permission = {"GET": "users.view", "PATCH": "users.manage", "DELETE": "users.manage"}
 
     def get(self, request, pk):
         u = get_object_or_404(User.objects.select_related("staff_profile__role").annotate(
@@ -452,6 +526,8 @@ class UserDetailView(AdminAPIView):
         action = str(request.data.get("action") or "")
         if action:
             return self._security_action(request, u, action)
+        if any(f in request.data for f in USER_EDITABLE if f != "is_active"):
+            return self._edit(request, u)
         if "is_active" not in request.data:
             return Response({"detail": "Rien à modifier."}, status=400)
         if u.pk == request.user.pk:
@@ -464,6 +540,84 @@ class UserDetailView(AdminAPIView):
             u.save(update_fields=["is_active"])
             log_action(request, "user.activate" if value else "user.deactivate", u)
         return Response({"id": u.pk, "is_active": u.is_active})
+
+    def _edit(self, request, u):
+        """Modifier un compte client : nom, email, téléphone, email confirmé, actif, nouveau mot de passe."""
+        if u.pk == request.user.pk:
+            return Response({"detail": "Modifiez votre propre compte depuis votre profil."}, status=400)
+        if _team_account(u):
+            return Response({"detail": "Ce compte appartient à l'équipe : gérez-le depuis la page Équipe."}, status=403)
+        payload = {k: request.data[k] for k in USER_EDITABLE if k in request.data}
+        data, errors = _clean_user_input(payload, user=u)
+        if errors:
+            return Response(errors, status=400)
+        changed, sign_out = [], False
+        with db_transaction.atomic():
+            for field in ("full_name", "phone", "is_active"):
+                if field in data and getattr(u, field) != data[field]:
+                    setattr(u, field, data[field])
+                    changed.append(field)
+            if "email" in data and data["email"] != u.email:
+                u.email = data["email"]
+                changed.append("email")
+                sign_out = True  # adresse de connexion changée : toutes les sessions sont fermées
+            if "email_verified" in data and data["email_verified"] != (u.email_verified_at is not None):
+                u.email_verified_at = timezone.now() if data["email_verified"] else None
+                changed.append("email_verified")
+            if data.get("password"):
+                u.set_password(data["password"])
+                changed.append("password")
+                sign_out = True
+            if changed:
+                u.save()
+        if sign_out or ("is_active" in changed and not u.is_active):
+            from apps.accounts.views import logout_everywhere
+
+            logout_everywhere(u)
+        if changed:
+            # Jamais la valeur d'un mot de passe dans le journal : seulement le nom des champs modifiés.
+            log_action(request, "user.update", u, {"fields": changed})
+        row = _user_row(u)
+        row["phone"] = u.phone
+        row["has_password"] = u.has_usable_password()
+        return Response({**row, "changed": changed})
+
+    def delete(self, request, pk):
+        """Supprimer un compte client. Confirmation obligatoire : l'adresse email du compte.
+
+        Sans paiement : suppression complète. Avec des paiements (à garder pour la comptabilité) :
+        le compte est anonymisé (email, nom, téléphone effacés), désactivé et déconnecté partout.
+        """
+        u = get_object_or_404(User, pk=pk)
+        if u.pk == request.user.pk:
+            return Response({"detail": "Vous ne pouvez pas supprimer votre propre compte."}, status=400)
+        if _team_account(u):
+            return Response({"detail": "Ce compte appartient à l'équipe : retirez-le d'abord depuis la page Équipe."}, status=403)
+        confirm = str(request.data.get("confirm") or "").strip().lower() if isinstance(request.data, dict) else ""
+        if not confirm or confirm != u.email.lower():
+            return Response({"confirm": "Saisissez l'adresse email du compte pour confirmer la suppression."}, status=400)
+        email, user_id = u.email, u.pk
+        from apps.accounts.views import logout_everywhere
+
+        with db_transaction.atomic():
+            if Transaction.objects.filter(user=u).exists():
+                logout_everywhere(u)
+                u.email = f"supprime-{u.pk}-{secrets.token_hex(4)}@deleted.meldrama.invalid"
+                u.full_name = ""
+                u.phone = ""
+                u.is_active = False
+                u.email_verified_at = None
+                u.set_unusable_password()
+                u.save()
+                u.social_accounts.all().delete()
+                WatchProgress.objects.filter(user=u).delete()
+                mode = "anonymized"
+            else:
+                u.delete()
+                mode = "deleted"
+        log_action(request, "user.delete", target_type="user", target_repr=email,
+                   details={"id": user_id, "mode": mode})
+        return Response({"deleted": True, "mode": mode})
 
     def _security_action(self, request, u, action):
         """Débloquer / verrouiller un compte, confirmer son email (mêmes actions que l'admin Django)."""

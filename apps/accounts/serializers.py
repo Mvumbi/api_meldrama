@@ -34,6 +34,11 @@ class UserSerializer(serializers.ModelSerializer):
             "id", "email", "date_joined", "subscription", "has_dashboard", "has_password", "auth_providers",
         ]
 
+    def validate_phone(self, value):
+        from .validators import normalize_phone
+
+        return normalize_phone(value)
+
     def get_has_password(self, user):
         """Faux pour un compte créé avec Google : « Mot de passe oublié » permet d'en définir un."""
         return user.has_usable_password()

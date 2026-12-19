@@ -54,7 +54,11 @@ class HasAdminPermission(BasePermission):
             return False
         required = getattr(view, "required_permission", None)
         if isinstance(required, dict):
-            required = required.get(request.method, required.get("*"))
+            method = "GET" if request.method == "HEAD" else request.method
+            required = required.get(method, required.get("*"))
+            if required is None:
+                # Méthode absente du dictionnaire : refusée par défaut (jamais ouverte par oubli).
+                return request.method == "OPTIONS"
         if required is None:
             return True
         if isinstance(required, (list, tuple, set)):
