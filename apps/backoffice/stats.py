@@ -120,6 +120,53 @@ def revenue_by_currency(qs):
     ]
 
 
+# Encaissements séparés par canal : chaque devise n'est comptée qu'avec son moyen de paiement.
+#  - Mobile Money (Reeserva) : francs CFA (XAF, XOF) et franc congolais (CDF) ;
+#  - Carte bancaire (MaishaPay) : dollars (USD).
+CHANNELS = [
+    {"key": "mobile_money", "label": "Mobile Money", "provider": "Reeserva", "method": Transaction.METHOD_MOBILE_MONEY,
+     "currencies": ["XAF", "XOF", "CDF"]},
+    {"key": "card", "label": "Carte bancaire", "provider": "MaishaPay", "method": Transaction.METHOD_CARD,
+     "currencies": ["USD"]},
+]
+CHANNEL_CURRENCIES = sorted({c for ch in CHANNELS for c in ch["currencies"]})
+
+
+def channel_filter(qs):
+    """Ne garde que les couples (moyen, devise) autorisés : MM en XAF/XOF/CDF, carte en USD."""
+    q = Q()
+    for ch in CHANNELS:
+        q |= Q(method=ch["method"], currency__in=ch["currencies"])
+    return qs.filter(q)
+
+
+def revenue_channels(qs):
+    """Montants encaissés par canal puis par devise (toutes les devises du canal, même à zéro)."""
+    rows = {
+        (r["method"], r["currency"]): r
+        for r in channel_filter(qs).values("method", "currency").annotate(
+            amount=Sum("amount"), fees=Sum("fees"), net=Sum("net_amount"), count=Count("id"),
+        )
+    }
+    result = []
+    for ch in CHANNELS:
+        currencies = []
+        for cur in ch["currencies"]:
+            r = rows.get((ch["method"], cur), {})
+            amount, fees, net = r.get("amount") or 0, r.get("fees") or 0, r.get("net") or 0
+            currencies.append({
+                "currency": cur, "count": r.get("count") or 0,
+                "amount": major_amount(amount, cur), "fees": major_amount(fees, cur),
+                # Net connu après confirmation du prestataire ; sinon brut moins frais.
+                "net": major_amount(net or max(0, amount - fees), cur),
+            })
+        result.append({
+            "key": ch["key"], "label": ch["label"], "provider": ch["provider"],
+            "count": sum(c["count"] for c in currencies), "currencies": currencies,
+        })
+    return result
+
+
 def confirmed_users():
     return User.objects.filter(Q(email_verified_at__isnull=False) | Q(is_staff=True) | Q(is_superuser=True))
 
@@ -155,8 +202,9 @@ def overview(period: Period) -> dict:
     success_rate = round(100 * finished.filter(status=Transaction.STATUS_COMPLETED).count() / finished_count, 1) \
         if finished_count else None
 
-    revenue = revenue_by_currency(completed_in(period))
+    revenue = revenue_by_currency(channel_filter(completed_in(period)))
     main_currency = revenue[0]["currency"] if revenue else "XAF"
+    channels = revenue_channels(completed_in(period))
 
     signups = _series_from(
         confirmed_users().filter(date_joined__gte=period.start_dt, date_joined__lt=period.end_dt)
@@ -170,6 +218,16 @@ def overview(period: Period) -> dict:
     )
     for point in revenue_series:  # dollars enregistrés en centimes
         point["value"] = major_amount(point["value"], main_currency)
+    # Une courbe par devise autorisée (le tableau de bord affiche la devise choisie).
+    revenue_by_cur = {}
+    for ch in CHANNELS:
+        for cur in ch["currencies"]:
+            pts = _series_from(
+                completed.filter(method=ch["method"], currency=cur).annotate(total=Sum("amount")), period,
+            )
+            for point in pts:
+                point["value"] = major_amount(point["value"], cur)
+            revenue_by_cur[cur] = pts
     visitors_series = _series_from(
         Visit.objects.filter(day__gte=period.start, day__lte=period.end)
         .annotate(bucket=_visit_trunc(period)).values("bucket").annotate(total=Count("visitor", distinct=True)),
@@ -187,6 +245,7 @@ def overview(period: Period) -> dict:
             "sales_prev": previous["sales"],
             "revenue": revenue,
             "main_currency": main_currency,
+            "channels": channels,
             "success_rate": success_rate,
             "visitors": current["visitors"],
             "visitors_prev": previous["visitors"],
@@ -201,6 +260,7 @@ def overview(period: Period) -> dict:
             "signups": signups,
             "sales": sales_series,
             "revenue": revenue_series,
+            "revenue_by_currency": revenue_by_cur,
             "visitors": visitors_series,
         },
         "top_series": top_series(period, limit=8),
@@ -243,7 +303,7 @@ def top_series(period: Period, limit=10):
 
 def revenue_by_series(period: Period, limit=10):
     rows = (
-        completed_in(period).values("series", "series__title", "series__slug", "currency")
+        channel_filter(completed_in(period)).values("series", "series__title", "series__slug", "currency")
         .annotate(amount=Sum("amount"), count=Count("id")).order_by("-amount")
     )
     out = [

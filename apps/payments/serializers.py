@@ -109,7 +109,23 @@ class CheckoutSerializer(serializers.Serializer):
         return attrs
 
 
+def validation_seconds_left(tx):
+    """Mobile Money par push USSD : secondes restantes pour valider sur le téléphone (compte à rebours).
+    Calculé par le serveur pour ne pas dépendre de l'heure du téléphone. None hors attente USSD."""
+    from datetime import timedelta
+
+    from django.conf import settings
+    from django.utils import timezone
+
+    if tx.gateway != "reeserva" or tx.status not in tx.OPEN_STATUSES or not tx.created_at:
+        return None
+    deadline = tx.created_at + timedelta(minutes=settings.PAYMENT_PUSH_WAIT_MINUTES)
+    return max(0, int((deadline - timezone.now()).total_seconds()))
+
+
 def transaction_payload(tx, subscription=None):
+    from django.conf import settings
+
     return {
         "id": str(tx.public_id),
         "status": tx.status,
@@ -125,4 +141,6 @@ def transaction_payload(tx, subscription=None):
         "operator": tx.operator.name if tx.gateway == "reeserva" and tx.operator_id else None,
         "subscription": subscription,
         "sandbox": tx.environment in ("test", "sandbox"),
+        "validation_seconds": validation_seconds_left(tx),
+        "validation_window": settings.PAYMENT_PUSH_WAIT_MINUTES * 60 if tx.gateway == "reeserva" else None,
     }

@@ -20,6 +20,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.cache import cache
 from django.db import close_old_connections, transaction as db_transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.subscriptions.models import PricingSettings
@@ -268,6 +269,11 @@ def _reeserva_user_message(exc):
     code = (exc.code or "").upper()
     if code == "PROVIDER_UNSUPPORTED":
         return "Cet opérateur n'est pas encore disponible pour ce pays. Choisis-en un autre ou paie par carte.", 400
+    if code == "PROVIDER_REJECTED":
+        # Refus de l'opérateur ou du compte marchand (ex. « Vous n'êtes pas autorisé à effectuer cette opération ») :
+        # ce n'est pas une erreur de saisie du client.
+        return ("Le paiement Mobile Money est momentanément indisponible pour cet opérateur. "
+                "Réessaie plus tard ou paie par carte bancaire."), 502
     if code in ("VALIDATION_ERROR", "AMOUNT_OUT_OF_RANGE") or exc.status == 400:
         return "La demande de paiement a été refusée (numéro ou montant). Vérifie ton numéro et réessaie.", 400
     return "Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502
@@ -283,6 +289,20 @@ def _create_reeserva_checkout(*, user, plan, country_code, series, client_refere
         raise PaymentError("Choisis ton opérateur Mobile Money.", 400, "BAD_OPERATOR")
     national = normalize_phone(country, phone, operator)
     full_phone = country.dial_code.lstrip("+") + national
+
+    # Anti-doublon : une seule demande de paiement à la fois sur un téléphone. Tant que la précédente
+    # attend la validation (code secret), on ne renvoie pas une deuxième demande qui pourrait être payée aussi.
+    window = timezone.now() - timedelta(minutes=settings.PAYMENT_PUSH_WAIT_MINUTES)
+    waiting = (Transaction.objects.filter(gateway=reeserva.PROVIDER, status__in=Transaction.OPEN_STATUSES,
+                                          created_at__gte=window)
+               .filter(Q(user=user) | Q(phone=full_phone)).order_by("-created_at").first())
+    if waiting is not None:
+        if waiting.user_id == user.pk and waiting.plan_id == plan.pk and waiting.phone == full_phone:
+            return waiting  # même demande (double appui, page rechargée) : on reprend celle en cours
+        raise PaymentError(
+            "Une demande de paiement attend déjà d'être validée sur ce téléphone. Valide-la avec ton code secret "
+            f"ou patiente {settings.PAYMENT_PUSH_WAIT_MINUTES} minutes avant d'en relancer une.", 409, "PUSH_PENDING",
+        )
 
     currency = country.currency
     pricing = PricingSettings.load()

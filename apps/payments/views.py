@@ -126,7 +126,8 @@ class TransactionStatusView(APIView):
 
     def get(self, request, public_id):
         tx = get_object_or_404(Transaction.objects.select_related("plan"), public_id=public_id, user=request.user)
-        tx = refresh_from_provider(tx)
+        # Mobile Money : vérification plus fréquente pour confirmer l'accès dès la validation sur le téléphone.
+        tx = refresh_from_provider(tx, min_interval_seconds=2 if tx.gateway == "reeserva" else 4)
         return Response(_payload(tx, request.user))
 
 

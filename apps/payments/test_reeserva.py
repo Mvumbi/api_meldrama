@@ -144,6 +144,53 @@ class ReeservaTests(APITestCase):
         self.assertIn("opérateur", res.json()["detail"])
         self.assertEqual(Transaction.objects.get().status, "failed")
 
+    def test_provider_rejected_is_not_blamed_on_the_customer(self):
+        body = json.dumps({"success": False, "error": {
+            "code": "PROVIDER_REJECTED", "message": "Payment request was rejected: Vous n'etes pas autorise a effectuer cette operation.",
+        }}).encode()
+        err = urllib.error.HTTPError("https://reeserva.com", 400, "Bad", {}, BytesIO(body))
+        res, _ = self.start(error=err)
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("momentanément indisponible", res.json()["detail"])
+        self.assertNotIn("numéro", res.json()["detail"])
+        tx = Transaction.objects.get()
+        self.assertEqual(tx.status, "failed")
+        self.assertTrue(tx.failure_reason.startswith("PROVIDER_REJECTED"))
+
+    def test_second_push_while_pending_reuses_the_same_payment(self):
+        res1, sent1 = self.start()
+        res2, sent2 = self.start(phone="06 123 45 67")  # même numéro, autre écriture
+        self.assertEqual(res2.status_code, 201, res2.content)
+        self.assertEqual(len(sent2), 0)  # aucune deuxième demande envoyée au téléphone
+        self.assertEqual(Transaction.objects.count(), 1)
+        self.assertEqual(res1.json()["id"], res2.json()["id"])
+
+    def test_countdown_seconds_for_validation(self):
+        res, _ = self.start()
+        out = res.json()
+        self.assertEqual(out["validation_window"], 180)
+        self.assertTrue(170 <= out["validation_seconds"] <= 180)
+
+    def test_other_push_refused_while_one_is_pending(self):
+        self.start()
+        res, sent = self.start(phone="061234568")
+        self.assertEqual((res.status_code, len(sent)), (409, 0))
+        self.assertEqual(res.json()["code"], "PUSH_PENDING")
+        # Un autre compte ne peut pas non plus relancer une demande sur ce même téléphone.
+        other = User.objects.create_user("autre@example.com", "Drama-Secret-2026")
+        self.client.force_authenticate(other)
+        res, sent = self.start()
+        self.assertEqual((res.status_code, len(sent)), (409, 0))
+
+    def test_provider_payment_linked_to_one_transaction_only(self):
+        from django.db import IntegrityError, transaction as db_tx
+
+        self.start()
+        tx = Transaction.objects.get()
+        with self.assertRaises(IntegrityError), db_tx.atomic():
+            Transaction.objects.create(user=self.user, plan=self.plan, method="mobile_money", gateway="reeserva",
+                                       reference=tx.reference, amount=tx.amount, currency="XAF")
+
     def test_immediate_failure_is_reported_and_retry_allowed(self):
         res, _ = self.start(response=payment(status="FAILED", failureReason="Insufficient funds", idempotencyKey=None))
         self.assertEqual(res.status_code, 402)

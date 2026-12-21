@@ -139,6 +139,10 @@ REST_FRAMEWORK = {
         "verify_resend": env("RATE_VERIFY_RESEND", default="6/hour"),
         # Vues d'épisodes : envoi limité par IP (anti-gonflage)
         "episode_view": env("RATE_EPISODE_VIEW", default="120/hour"),
+        # Liens de lecture : un spectateur normal en demande quelques dizaines par heure ;
+        # au-delà, c'est un robot qui aspire le catalogue (par compte, ou par IP sans compte).
+        "episode_play": env("RATE_EPISODE_PLAY", default="240/hour"),
+        "episode_play_burst": env("RATE_EPISODE_PLAY_BURST", default="40/min"),
         # Paiements : limites anti-abus (par compte et par adresse IP)
         "payment_burst": env("RATE_PAYMENT_BURST", default="5/min"),
         "payment_hourly": env("RATE_PAYMENT_HOURLY", default="20/hour"),
@@ -218,7 +222,7 @@ BUNNY_STREAM_TOKEN_KEY = env("BUNNY_STREAM_TOKEN_KEY", default="")
 BUNNY_TIMEOUT = env.int("BUNNY_TIMEOUT", default=15)
 # Durée d'une autorisation d'envoi (secondes) et d'un lien de lecture signé
 BUNNY_UPLOAD_TTL = env.int("BUNNY_UPLOAD_TTL", default=6 * 3600)
-BUNNY_PLAY_TTL = env.int("BUNNY_PLAY_TTL", default=4 * 3600)
+BUNNY_PLAY_TTL = env.int("BUNNY_PLAY_TTL", default=2 * 3600)  # lien vidéo signé : 2 h, renouvelé par le lecteur
 # Taille maximale d'une vidéo envoyée depuis le tableau de bord (octets)
 BUNNY_MAX_UPLOAD_BYTES = env.int("BUNNY_MAX_UPLOAD_BYTES", default=4 * 1024 ** 3)
 
@@ -268,6 +272,8 @@ MAISHAPAY_CALLBACK_URL = env("MAISHAPAY_CALLBACK_URL", default="")
 PAYMENT_PENDING_MINUTES = max(5, env.int("PAYMENT_PENDING_MINUTES", default=60))
 PAYMENT_MAX_OPEN_PER_USER = env.int("PAYMENT_MAX_OPEN_PER_USER", default=3)
 PAYMENT_MAX_PER_DAY = env.int("PAYMENT_MAX_PER_DAY", default=15)
+# Mobile Money : délai pendant lequel une demande en attente sur un téléphone bloque une nouvelle demande.
+PAYMENT_PUSH_WAIT_MINUTES = max(1, env.int("PAYMENT_PUSH_WAIT_MINUTES", default=3))
 PAYMENT_WEBHOOK_MAX_BYTES = env.int("PAYMENT_WEBHOOK_MAX_BYTES", default=65536)
 PAYMENT_ASYNC_PROCESSING = env.bool("PAYMENT_ASYNC_PROCESSING", default=True)
 PAYMENT_SUCCESS_URL = env("PAYMENT_SUCCESS_URL", default="")

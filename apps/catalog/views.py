@@ -174,16 +174,36 @@ class SeriesDetailView(generics.RetrieveAPIView):
         return context
 
 
+class EpisodePlayBurstThrottle(ScopedRateThrottle):
+    scope_attr = "throttle_scope_burst"
+
+
+# Outils de téléchargement connus : jamais de lien de lecture pour eux.
+DOWNLOADER_AGENTS = re.compile(
+    r"yt-dlp|youtube-dl|ffmpeg|\blavf|aria2|\bwget\b|\bcurl/|python-requests|python-urllib|httpie|"
+    r"go-http-client|streamlink|n_m3u8dl|internet download manager|\bidman|jdownloader|\bvlc/",
+    re.IGNORECASE,
+)
+
+
 class EpisodePlayView(APIView):
     """Renvoie l'adresse de lecture si l'utilisateur y a droit.
 
     - 401 + code LOGIN_REQUIRED : épisode payant, utilisateur non connecté → écran de connexion
     - 403 + code SUBSCRIPTION_REQUIRED : connecté mais sans abonnement actif → écran d'abonnement
+    Protection anti-téléchargement : lien signé qui expire, limite de fréquence, outils de
+    téléchargement refusés.
     """
 
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [ScopedRateThrottle, EpisodePlayBurstThrottle]
+    throttle_scope = "episode_play"
+    throttle_scope_burst = "episode_play_burst"
 
     def get(self, request, pk):
+        if DOWNLOADER_AGENTS.search(request.META.get("HTTP_USER_AGENT", "") or ""):
+            return Response({"code": "FORBIDDEN_CLIENT", "detail": "Lecture possible uniquement sur MelDrama."},
+                            status=status.HTTP_403_FORBIDDEN)
         episode = get_object_or_404(
             Episode.objects.playable().select_related("series"), pk=pk, series__is_published=True
         )

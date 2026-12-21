@@ -253,7 +253,8 @@ class TransactionListView(AdminAPIView):
         summary = {
             "count": qs.count(),
             "completed": qs.filter(status=Transaction.STATUS_COMPLETED).count(),
-            "revenue": stats.revenue_by_currency(qs.filter(status=Transaction.STATUS_COMPLETED)),
+            "revenue": stats.revenue_by_currency(stats.channel_filter(qs.filter(status=Transaction.STATUS_COMPLETED))),
+            "channels": stats.revenue_channels(qs.filter(status=Transaction.STATUS_COMPLETED)),
         }
         response = self.paginate(request, qs, stats.transaction_row)
         response.data["summary"] = summary

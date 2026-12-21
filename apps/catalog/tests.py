@@ -173,3 +173,25 @@ class SeedDemoTests(APITestCase):
         call_command("seed_demo", episodes=3, reset=True, verbosity=0)
         self.assertEqual(Series.objects.count(), 5)
         self.assertEqual(Banner.objects.count(), 3)
+
+
+class EpisodePlayProtectionTests(APITestCase):
+    """Anti-téléchargement : outils de téléchargement refusés, fréquence limitée."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.series = Series.objects.create(title="Prot", slug="prot", is_published=True)
+        self.ep = Episode.objects.create(series=self.series, number=1, title="E1", status=Episode.STATUS_READY,
+                                         hls_path="https://cdn.example.com/e1.m3u8", is_published=True)
+
+    def test_downloader_user_agents_refused(self):
+        url = reverse("catalog-episode-play", args=[self.ep.pk])
+        for ua in ("yt-dlp/2026.01.01", "Lavf/60.3.100", "curl/8.5.0", "python-requests/2.32", "Wget/1.21"):
+            with self.subTest(ua):
+                res = self.client.get(url, HTTP_USER_AGENT=ua)
+                self.assertEqual(res.status_code, 403)
+                self.assertEqual(res.data["code"], "FORBIDDEN_CLIENT")
+        ok = self.client.get(url, HTTP_USER_AGENT="Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36")
+        self.assertNotEqual(ok.status_code, 403)

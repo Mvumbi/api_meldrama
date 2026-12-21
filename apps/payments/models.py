@@ -207,6 +207,13 @@ class Transaction(models.Model):
             models.Index(fields=["user", "-created_at"]),
             models.Index(fields=["status", "-created_at"]),
         ]
+        constraints = [
+            # Un paiement du prestataire ne peut correspondre qu'à une seule transaction MelDrama
+            # (aucun accès Premium ouvert deux fois avec le même paiement).
+            models.UniqueConstraint(
+                fields=["gateway", "reference"], condition=~models.Q(reference=""), name="unique_provider_payment",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.reference or self.public_id} — {major_amount(self.amount, self.currency)} {self.currency} ({self.get_status_display()})"

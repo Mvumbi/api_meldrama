@@ -118,7 +118,11 @@ class PaymentTestCase(APITestCase):
                 body = json.loads(req.data.decode())
                 tx = Transaction.objects.get(public_id=body["client_reference"])
                 sent.append(req)
-                return FakeResponse(session(tx), 201)
+                data = session(tx)
+                # Chaque session réelle a son propre identifiant (une référence = une seule transaction).
+                if Transaction.objects.filter(gateway="monerails", reference=SESSION_ID).exists():
+                    data["id"] = f"{SESSION_ID}_{tx.pk}"
+                return FakeResponse(data, 201)
             return fake(req, timeout)
 
         with mock.patch("apps.payments.monerails.urllib.request.urlopen", side_effect=wrapped):
@@ -152,7 +156,8 @@ class CheckoutTests(PaymentTestCase):
             body = json.loads(sent[-1].data.decode())
             self.assertEqual((body["currency"], body["amount"], body["countries"]), (currency, minor, [country]))
             tx = Transaction.objects.get(public_id=res.json()["id"])
-            self.assertEqual((tx.currency, tx.amount, tx.gateway, tx.reference), (currency, amount, "monerails", SESSION_ID))
+            self.assertEqual((tx.currency, tx.amount, tx.gateway), (currency, amount, "monerails"))
+            self.assertTrue(tx.reference.startswith(SESSION_ID))
             self.assertTrue(res.json()["redirect_url"].startswith("https://pay.monerails.com/"))
 
     def test_request_is_signed_idempotent_and_never_leaks_key(self):
