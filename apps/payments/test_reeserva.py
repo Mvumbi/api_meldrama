@@ -29,7 +29,7 @@ RS_KEYS = dict(
     MOBILE_MONEY_PROVIDER="reeserva",
     REESERVA_API_KEY="rsk_live_test_key",
     REESERVA_WEBHOOK_SECRET=RS_SECRET,
-    REESERVA_PHONE_FIELDS=["phone_number", "payerPhone"],
+    REESERVA_PHONE_FIELDS=["phone_number"],
     REESERVA_NOTIFY_URL="",
 )
 PAY_ID = "pay_01HZTEST"
@@ -110,7 +110,8 @@ class ReeservaTests(APITestCase):
         self.assertEqual((body["country"], body["operator"], body["currency"], body["amount"]),
                          ("CG", "mtn", "XAF", self.amount))
         self.assertEqual(body["phone_number"], "242061234567")
-        self.assertEqual(body["payerPhone"], "242061234567")
+        # Corps conforme au schéma officiel CollectDto : aucun champ en plus.
+        self.assertEqual(set(body), {"operator", "country", "phone_number", "amount", "currency"})
         tx = Transaction.objects.get()
         self.assertEqual(req.get_header("Idempotency-key"), str(tx.public_id))
         self.assertEqual((tx.gateway, tx.reference, tx.status, tx.environment), ("reeserva", PAY_ID, "pending", "live"))

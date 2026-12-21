@@ -1,10 +1,3 @@
-"""Service des fichiers média avec prise en charge des requêtes Range (HTTP 206).
-
-Les lecteurs vidéo (ExoPlayer, AVPlayer) demandent la vidéo par morceaux : sans
-Range, avancer dans une vidéo servie localement échoue. En production, les vidéos
-passent par le CDN (CloudFront), qui gère Range nativement.
-"""
-
 import mimetypes
 import os
 import re

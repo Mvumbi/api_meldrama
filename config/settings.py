@@ -248,8 +248,11 @@ REESERVA_API_KEY = env("REESERVA_API_KEY", default="")
 REESERVA_WEBHOOK_SECRET = env("REESERVA_WEBHOOK_SECRET", default="")
 REESERVA_TIMEOUT = env.int("REESERVA_TIMEOUT", default=25)
 REESERVA_WEBHOOK_TOLERANCE = env.int("REESERVA_WEBHOOK_TOLERANCE", default=300)  # secondes
-# Nom du champ téléphone envoyé à /payments/collect (la documentation cite les deux).
-REESERVA_PHONE_FIELDS = [f.strip() for f in env("REESERVA_PHONE_FIELDS", default="phone_number,payerPhone").split(",") if f.strip()]
+# Champ(s) téléphone envoyé(s) à /payments/collect. Le schéma officiel (CollectDto, openapi.json) n'accepte que
+# « phone_number » : un champ inconnu fait refuser la demande (HTTP 400 VALIDATION_ERROR).
+REESERVA_PHONE_FIELDS = [f.strip() for f in env("REESERVA_PHONE_FIELDS", default="phone_number").split(",") if f.strip()]
+# « description » ne fait pas partie du schéma officiel : envoyée seulement si on l'active explicitement.
+REESERVA_SEND_DESCRIPTION = env.bool("REESERVA_SEND_DESCRIPTION", default=False)
 # Facultatif : adresse de notification par paiement (en plus du webhook global du compte).
 REESERVA_NOTIFY_URL = env("REESERVA_NOTIFY_URL", default="")
 

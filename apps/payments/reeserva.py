@@ -198,17 +198,19 @@ def _request(method, path, body=None, *, transaction=None, idempotency_key=None)
 
 def collect(*, amount, currency, country, operator, phone, description, transaction=None, idempotency_key=None):
     """Envoie la demande de paiement (push USSD) sur le téléphone du client."""
+    # Corps strictement conforme au schéma officiel CollectDto (https://reeserva.com/openapi.json) :
+    # operator, country, phone_number (E.164 sans « + », ex. 242061234567), amount, currency, notify_url.
+    # Tout champ en plus peut faire refuser la demande par la validation de Reeserva (HTTP 400).
     body = {
+        "operator": operator,
+        "country": country,
         "amount": int(amount),
         "currency": currency,
-        "country": country,
-        "operator": operator,
-        "description": description[:140],
     }
-    # Le schéma OpenAPI nomme le champ phone_number, les exemples par pays payerPhone : on envoie les
-    # champs choisis dans le .env (les deux par défaut).
-    for field in settings.REESERVA_PHONE_FIELDS:
+    for field in settings.REESERVA_PHONE_FIELDS or ["phone_number"]:
         body[field] = phone
+    if getattr(settings, "REESERVA_SEND_DESCRIPTION", False) and description:
+        body["description"] = description[:140]
     if settings.REESERVA_NOTIFY_URL:
         body["notify_url"] = settings.REESERVA_NOTIFY_URL
     return _request("POST", "/payments/collect", body, transaction=transaction, idempotency_key=idempotency_key)
