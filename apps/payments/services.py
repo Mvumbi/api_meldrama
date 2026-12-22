@@ -199,7 +199,7 @@ def _create_checkout(*, user, plan, country_code, series, client_reference, ip, 
         tx.failure_reason = str(exc)[:255]
         tx.save(update_fields=["status", "failure_reason", "updated_at"])
         log_event(tx, TransactionEvent.PROVIDER_ERROR, str(exc), http_status=exc.status, code=exc.code)
-        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502) from exc
+        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 503) from exc
 
     tx.reference = str(data.get("id") or "")[:64]
     tx.checkout_url = _safe_url(data.get("url"))
@@ -212,7 +212,7 @@ def _create_checkout(*, user, plan, country_code, series, client_reference, ip, 
         tx.failure_reason = "Réponse Monerails incomplète (identifiant ou page de paiement manquant)"
         tx.save(update_fields=["status", "failure_reason", "updated_at"])
         log_event(tx, TransactionEvent.PROVIDER_ERROR, tx.failure_reason)
-        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502)
+        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 503)
     log_event(tx, TransactionEvent.SENT, tx.reference, mode=tx.environment)
     return tx
 
@@ -307,6 +307,9 @@ def retry_push(tx, *, ip=None, user_agent=""):
     )
 
 
+# Les erreurs des prestataires (Reeserva, MaishaPay) sont renvoyées en 503 et jamais en 502/504 :
+# Cloudflare remplace les réponses 502/504 du serveur par sa propre page d'erreur, et le client ne
+# verrait alors plus le message clair prévu.
 def _reeserva_user_message(exc):
     code = (exc.code or "").upper()
     if code == "PROVIDER_UNSUPPORTED":
@@ -315,10 +318,10 @@ def _reeserva_user_message(exc):
         # Refus de l'opérateur ou du compte marchand (ex. « Vous n'êtes pas autorisé à effectuer cette opération ») :
         # ce n'est pas une erreur de saisie du client.
         return ("Le paiement Mobile Money est momentanément indisponible pour cet opérateur. "
-                "Réessaie plus tard ou paie par carte bancaire."), 502
+                "Réessaie plus tard ou paie par carte bancaire."), 503
     if code in ("VALIDATION_ERROR", "AMOUNT_OUT_OF_RANGE") or exc.status == 400:
         return "La demande de paiement a été refusée (numéro ou montant). Vérifie ton numéro et réessaie.", 400
-    return "Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502
+    return "Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 503
 
 
 def _create_reeserva_checkout(*, user, plan, country_code, series, client_reference, ip, user_agent,
@@ -387,7 +390,7 @@ def _create_reeserva_checkout(*, user, plan, country_code, series, client_refere
         tx.failure_reason = "Réponse Reeserva sans identifiant de paiement"
         tx.save()
         log_event(tx, TransactionEvent.PROVIDER_ERROR, tx.failure_reason)
-        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 502)
+        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 503)
     tx.save()
     log_event(tx, TransactionEvent.SENT, tx.reference, mode=tx.environment, operator=operator.code)
 
@@ -597,7 +600,7 @@ def _create_card_checkout(*, user, plan, country_code, series, client_reference,
         tx.failure_reason = str(exc)[:255]
         tx.save(update_fields=["status", "failure_reason", "updated_at"])
         log_event(tx, TransactionEvent.PROVIDER_ERROR, str(exc), http_status=exc.status)
-        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 502) from exc
+        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 503) from exc
 
     tx.reference = str(data.get("transactionId") or "")[:64]
     tx.checkout_url = _safe_url(data.get("paymentPage"))
@@ -610,7 +613,7 @@ def _create_card_checkout(*, user, plan, country_code, series, client_reference,
                              or "Réponse MaishaPay sans page de paiement")[:255]
         tx.save()
         log_event(tx, TransactionEvent.PROVIDER_ERROR, tx.failure_reason)
-        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 502)
+        raise PaymentError("Le paiement par carte n'a pas pu être lancé. Réessaie dans un instant.", 503)
     tx.save()
     log_event(tx, TransactionEvent.SENT, tx.reference or card_reference(tx), mode=tx.environment, card=provider)
     return tx

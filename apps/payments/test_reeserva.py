@@ -150,7 +150,7 @@ class ReeservaTests(APITestCase):
         }}).encode()
         err = urllib.error.HTTPError("https://reeserva.com", 400, "Bad", {}, BytesIO(body))
         res, _ = self.start(error=err)
-        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.status_code, 503)
         self.assertIn("momentanément indisponible", res.json()["detail"])
         self.assertNotIn("numéro", res.json()["detail"])
         tx = Transaction.objects.get()

@@ -193,7 +193,7 @@ class CheckoutTests(PaymentTestCase):
         fake, _ = router(**{"POST /checkout/sessions": http_error(400, "country_unsupported", "Pays non ouvert")})
         with mock.patch("apps.payments.monerails.urllib.request.urlopen", side_effect=fake):
             res = self.client.post(reverse("payment-checkout"), {"plan": "weekly", "country": "CG"}, format="json")
-        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.status_code, 503)
         tx = Transaction.objects.get()
         self.assertEqual(tx.status, Transaction.STATUS_FAILED)
         self.assertIn("Pays non ouvert", tx.failure_reason)
@@ -204,7 +204,7 @@ class CheckoutTests(PaymentTestCase):
         with mock.patch("apps.payments.monerails.urllib.request.urlopen") as op:
             res = self.client.post(reverse("payment-checkout"), {"plan": "weekly", "country": "CG"}, format="json")
         op.assert_not_called()
-        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.status_code, 503)
         self.assertIn("MONERAILS_API_KEY contient un caractère invalide", Transaction.objects.get().failure_reason)
 
     @override_settings(PAYMENT_MAX_OPEN_PER_USER=2)

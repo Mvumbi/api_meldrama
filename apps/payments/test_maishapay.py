@@ -158,7 +158,7 @@ class CardPaymentTests(APITestCase):
     @override_settings(MAISHAPAY_GATEWAY_MODE="1")
     def test_sandbox_key_refused_in_production(self):
         res, _ = self.start()
-        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.status_code, 503)
 
 
     def test_late_success_after_expiry_grants_access(self):

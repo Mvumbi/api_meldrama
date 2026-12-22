@@ -362,7 +362,7 @@ class EpisodeUploadView(AdminAPIView):
         try:
             guid = bunny.create_video(title)
         except bunny.BunnyError as exc:
-            return Response({"detail": str(exc)}, status=502)
+            return Response({"detail": str(exc)}, status=503)
 
         old_guid = episode.bunny_video_id
         episode.bunny_video_id = guid
@@ -398,7 +398,7 @@ class EpisodeRefreshView(AdminAPIView):
         try:
             found = refresh_from_bunny(episode)
         except bunny.BunnyError as exc:
-            return Response({"detail": str(exc)}, status=502)
+            return Response({"detail": str(exc)}, status=503)
         if not found:
             episode.status = Episode.STATUS_ERROR
             episode.save(update_fields=["status"])
