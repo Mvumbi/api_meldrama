@@ -32,7 +32,15 @@ from apps.payments.models import Transaction
 from apps.subscriptions.models import Subscription
 
 from . import notifications, stats
-from .access import AdminThrottle, HasAdminPermission, log_action, staff_member, user_permissions
+from .access import (
+    AdminSensitiveBurstThrottle,
+    AdminSensitiveThrottle,
+    AdminThrottle,
+    HasAdminPermission,
+    log_action,
+    staff_member,
+    user_permissions,
+)
 from .models import AdminActionLog, Role, StaffMember, Visit
 from .permissions_catalog import ALL_CODES, catalog_as_list, clean_codes
 from .reports import build_transactions_pdf
@@ -58,8 +66,10 @@ class AdminPagination(PageNumberPagination):
 
 class AdminAPIView(APIView):
     permission_classes = [HasAdminPermission]
-    throttle_classes = [AdminThrottle]
+    throttle_classes = [AdminThrottle, AdminSensitiveBurstThrottle, AdminSensitiveThrottle]
     required_permission = None
+    # Méthodes considérées comme sensibles (en plus de DELETE) : limites de requêtes plus strictes.
+    sensitive_methods = ()
 
     def paginate(self, request, queryset, serialize):
         paginator = AdminPagination()
@@ -210,6 +220,7 @@ class SeriesListView(AdminAPIView):
 
 class SeriesUpdateView(AdminAPIView):
     required_permission = "series.manage"
+    sensitive_methods = ("PATCH",)
 
     def patch(self, request, pk):
         series = get_object_or_404(Series, pk=pk)
@@ -333,6 +344,7 @@ def _latest_visit(field):
 
 class UserListView(AdminAPIView):
     required_permission = {"GET": "users.view", "POST": "users.manage"}
+    sensitive_methods = ("POST",)
 
     def post(self, request):
         """Création d'un compte client depuis le tableau de bord (jamais un membre de l'équipe : page Équipe)."""
@@ -493,6 +505,7 @@ def _user_row(u):
 
 class UserDetailView(AdminAPIView):
     required_permission = {"GET": "users.view", "PATCH": "users.manage", "DELETE": "users.manage"}
+    sensitive_methods = ("PATCH",)
 
     def get(self, request, pk):
         u = get_object_or_404(User.objects.select_related("staff_profile__role").annotate(
@@ -647,6 +660,7 @@ class UnverifiedPurgeView(AdminAPIView):
     """Supprime les inscriptions jamais confirmées (robots), plus vieilles que N heures, sans aucun paiement."""
 
     required_permission = "users.manage"
+    sensitive_methods = ("POST",)
 
     def _queryset(self, hours):
         return User.objects.filter(
@@ -686,6 +700,7 @@ def _check_grantable(request, codes) -> str | None:
 
 class RoleListView(AdminAPIView):
     required_permission = {"GET": "staff.manage", "POST": "roles.manage"}
+    sensitive_methods = ("POST",)
 
     def get(self, request):
         roles = Role.objects.annotate(n=Count("members"))
@@ -711,6 +726,7 @@ class RoleListView(AdminAPIView):
 
 class RoleDetailView(AdminAPIView):
     required_permission = "roles.manage"
+    sensitive_methods = ("PATCH",)
 
     def patch(self, request, pk):
         role = get_object_or_404(Role, pk=pk)
@@ -778,6 +794,7 @@ def _random_password(length=14) -> str:
 
 class StaffListView(AdminAPIView):
     required_permission = "staff.manage"
+    sensitive_methods = ("POST",)
 
     def get(self, request):
         members = StaffMember.objects.select_related("user", "role", "created_by")
@@ -833,6 +850,7 @@ class StaffListView(AdminAPIView):
 
 class StaffDetailView(AdminAPIView):
     required_permission = "staff.manage"
+    sensitive_methods = ("PATCH",)
 
     def _get(self, request, user_id):
         member = get_object_or_404(StaffMember.objects.select_related("user", "role"), user_id=user_id)

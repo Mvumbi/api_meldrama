@@ -16,6 +16,7 @@ urlpatterns = [
     path("api/catalog/", include("apps.catalog.urls")),
     path("api/subscriptions/", include("apps.subscriptions.urls")),
     path("api/payments/", include("apps.payments.urls")),
+    path("api/push/", include("apps.push.urls")),
     # Tableau de bord d'administration (site web /admin) et mesure d'audience
     path("api/admin/", include("apps.backoffice.urls")),
     path("api/analytics/", include("apps.backoffice.analytics_urls")),

@@ -66,6 +66,11 @@ def apply_video_data(episode: Episode, data: dict) -> list[str]:
         episode.video_updated_at = timezone.now()
         changed.append("video_updated_at")
         episode.save(update_fields=changed)
+        if "status" in changed and episode.status == Episode.STATUS_READY and episode.is_published:
+            # Premier épisode visible : envoie l'annonce « nouvelle série » si elle attendait.
+            from apps.push.services import flush_pending
+
+            flush_pending(episode.series)
     return changed
 
 

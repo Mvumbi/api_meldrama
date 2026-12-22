@@ -43,6 +43,7 @@ def pricing_payload():
 
 class PricingView(AdminAPIView):
     required_permission = "pricing.manage"
+    sensitive_methods = ("PATCH",)
 
     def get(self, request):
         return Response(pricing_payload())
@@ -93,6 +94,7 @@ class PricingView(AdminAPIView):
 
 class PlanPriceView(AdminAPIView):
     required_permission = "pricing.manage"
+    sensitive_methods = ("PATCH",)
 
     def patch(self, request, code):
         plan = Plan.objects.filter(code=code).first()

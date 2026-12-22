@@ -21,6 +21,7 @@ from apps.catalog import bunny
 from apps.catalog.models import Category, Episode, Series
 from apps.catalog.serializers import episode_thumbnail
 from apps.catalog.video_status import refresh_from_bunny
+from apps.push import services as push
 
 from .access import log_action
 from .views import AdminAPIView, SeriesListView
@@ -117,6 +118,9 @@ def series_dict(request, s: Series, with_episodes=False):
     }
     if with_episodes:
         data["episodes"] = [episode_dict(request, ep) for ep in s.episodes.order_by("number")]
+        # Annonce par notification push : "" (jamais demandée), pending, sending ou sent
+        data["announcement"] = push.announcement_state(s)
+        data["push_enabled"] = push.is_configured()
     return data
 
 
@@ -177,6 +181,17 @@ class CategoryListView(AdminAPIView):
 
 
 # ---------------------------------------------------------------- séries
+def _announce_if_requested(request, series):
+    """Notification push « nouvelle série » : uniquement si l'admin l'a confirmée (notify=true) et que
+    la série est publiée. Envoyée une seule fois ; mise en attente si aucun épisode n'est encore visible."""
+    if not _bool(request.data.get("notify")) or not series.is_published:
+        return None
+    state = push.request_series_announcement(series, request.user)
+    if state in ("sending", "pending"):
+        log_action(request, "series.announce", series, details={"push": state})
+    return state
+
+
 class SeriesCollectionView(SeriesListView):
     """GET : liste avec statistiques (inchangée). POST : création d'une série (multipart)."""
 
@@ -192,6 +207,7 @@ class SeriesCollectionView(SeriesListView):
             if categories is not None:
                 series.categories.set(categories)
         log_action(request, "series.create", series)
+        _announce_if_requested(request, series)
         return Response(series_dict(request, series, with_episodes=True), status=201)
 
 
@@ -216,10 +232,11 @@ class SeriesDetailView(AdminAPIView):
                 series.categories.set(categories)
         if series.is_published != was_published:
             log_action(request, "series.publish" if series.is_published else "series.unpublish", series)
-        if set(request.data.keys()) - {"is_published"} or request.FILES:
+        if set(request.data.keys()) - {"is_published", "notify"} or request.FILES:
             log_action(request, "series.update", series)
+        push_state = _announce_if_requested(request, series)
         series.refresh_from_db()
-        return Response(series_dict(request, series, with_episodes=True))
+        return Response({**series_dict(request, series, with_episodes=True), "push": push_state})
 
     def delete(self, request, pk):
         series = self._get(pk)
@@ -300,6 +317,8 @@ class EpisodeDetailView(AdminAPIView):
         episode.save(update_fields=fields)
         if episode.is_published != published_before:
             log_action(request, "episode.publish" if episode.is_published else "episode.unpublish", episode)
+            if episode.is_published:
+                push.flush_pending(episode.series)  # annonce de la série en attente d'un épisode visible
         if set(fields) - {"is_published"}:
             log_action(request, "episode.update", episode)
         return Response(episode_dict(request, episode))

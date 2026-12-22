@@ -34,6 +34,7 @@ INSTALLED_APPS = [
     "apps.subscriptions",
     "apps.payments",
     "apps.backoffice",
+    "apps.push",
 ]
 
 MIDDLEWARE = [
@@ -152,9 +153,16 @@ REST_FRAMEWORK = {
         "payment_webhook": env("RATE_PAYMENT_WEBHOOK", default="120/min"),
         # Tableau de bord d'administration (par membre de l'équipe) et mesure d'audience (par IP)
         "admin": env("RATE_ADMIN", default="600/min"),
+        # Actions sensibles du tableau de bord (suppressions, tarifs, équipe, comptes, abonnements offerts…)
+        "admin_sensitive": env("RATE_ADMIN_SENSITIVE", default="60/hour"),
+        "admin_sensitive_burst": env("RATE_ADMIN_SENSITIVE_BURST", default="10/min"),
         "analytics_visit": env("RATE_ANALYTICS_VISIT", default="300/hour"),
         # Notifications Bunny Stream (encodage des vidéos)
         "bunny_webhook": env("RATE_BUNNY_WEBHOOK", default="300/min"),
+        # Notifications push : abonnement / désabonnement depuis le site (par IP)
+        "push": env("RATE_PUSH", default="30/hour"),
+        # Modification du profil (nom, téléphone) : par compte
+        "profile_update": env("RATE_PROFILE_UPDATE", default="20/hour"),
     },
     # Nombre de proxys de confiance devant Django (ex. 1 derrière Nginx) pour lire la vraie IP.
     "NUM_PROXIES": env.int("NUM_PROXIES", default=None),
@@ -177,7 +185,19 @@ EMAIL_USE_TLS = env.bool("EMAIL_USE_TLS", default=True)
 EMAIL_HOST_USER = env("EMAIL_HOST_USER", default="")
 EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", default="")
 EMAIL_TIMEOUT = 15
+# Envoi dans un fil séparé (réponse immédiate de l'API) quand un vrai serveur SMTP est configuré.
+EMAIL_ASYNC = env.bool("EMAIL_ASYNC", default=True)
 DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="MelDrama <no-reply@meldrama.com>")
+
+# ---------------------------------------------------------------- Notifications push (Web Push)
+# Clés créées par « manage.py generate_vapid_keys » (écrites directement dans le .env).
+VAPID_PUBLIC_KEY = env("VAPID_PUBLIC_KEY", default="")
+VAPID_PRIVATE_KEY = env("VAPID_PRIVATE_KEY", default="")
+VAPID_SUBJECT = env("VAPID_SUBJECT", default="mailto:contact@meldrama.com")
+PUSH_SITE_URL = env("PUSH_SITE_URL", default="https://meldrama.com")
+# Adresse publique de l'API (les affiches des séries y sont servies, sous /media/)
+PUSH_MEDIA_BASE_URL = env("PUSH_MEDIA_BASE_URL", default="https://api.meldrama.com")
+PUSH_ASYNC = env.bool("PUSH_ASYNC", default=True)
 
 # ---------------------------------------------------------------- MelDrama
 PASSWORD_RESET_CODE_TTL_MINUTES = env.int("PASSWORD_RESET_CODE_TTL_MINUTES", default=15)

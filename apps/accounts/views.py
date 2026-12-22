@@ -20,6 +20,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from . import google_auth, lockout
 from .antibot import HONEYPOT_FIELD, RegisterDailyIPThrottle, RegisterIPThrottle, ResendIPThrottle, honeypot_filled
 from .emails import (
+    code_allowed,
     send_account_exists_notice,
     send_password_changed_notice,
     send_password_reset_code,
@@ -359,9 +360,20 @@ class LogoutView(generics.GenericAPIView):
         return Response(status=status.HTTP_205_RESET_CONTENT)
 
 
+class ProfileUpdateThrottle(ScopedRateThrottle):
+    """Modification du profil limitée par compte (la lecture de /auth/me/ n'est pas concernée)."""
+
+    def allow_request(self, request, view):
+        if request.method != "PATCH":
+            return True
+        return super().allow_request(request, view)
+
+
 class MeView(generics.RetrieveUpdateAPIView):
     serializer_class = UserSerializer
     http_method_names = ["get", "patch"]
+    throttle_classes = [ProfileUpdateThrottle]
+    throttle_scope = "profile_update"
 
     def get_object(self):
         return self.request.user
@@ -369,6 +381,8 @@ class MeView(generics.RetrieveUpdateAPIView):
 
 class ChangePasswordView(generics.GenericAPIView):
     serializer_class = ChangePasswordSerializer
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     def post(self, request):
         user = request.user
@@ -417,7 +431,9 @@ class PasswordResetRequestView(generics.GenericAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = User.objects.filter(email__iexact=serializer.validated_data["email"], is_active=True).first()
-        if user:
+        # Au plus un code par minute et 6 par heure pour une même adresse (anti-bombardement de boîte mail) ;
+        # la réponse reste identique dans tous les cas.
+        if user and code_allowed("reset", user.email):
             _, raw_code = PasswordResetCode.issue_for(user, PasswordResetCode.PURPOSE_RESET)
             send_password_reset_code(user, raw_code)
         return Response({"detail": RESET_REQUEST_MESSAGE})

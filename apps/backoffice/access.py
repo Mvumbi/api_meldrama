@@ -43,6 +43,30 @@ class AdminThrottle(UserRateThrottle):
     scope = "admin"
 
 
+def is_sensitive(request, view) -> bool:
+    """Action sensible : toute suppression, plus les méthodes listées dans `sensitive_methods` de la vue
+    (tarifs, équipe, rôles, comptes, abonnements offerts, moyens de paiement…)."""
+    method = request.method.upper()
+    return method == "DELETE" or method in getattr(view, "sensitive_methods", ())
+
+
+class AdminSensitiveThrottle(UserRateThrottle):
+    """Actions sensibles : limite horaire par membre de l'équipe (un compte volé ne peut pas tout casser d'un coup)."""
+
+    scope = "admin_sensitive"
+
+    def allow_request(self, request, view):
+        if not is_sensitive(request, view):
+            return True
+        return super().allow_request(request, view)
+
+
+class AdminSensitiveBurstThrottle(AdminSensitiveThrottle):
+    """Actions sensibles : pas plus de quelques-unes par minute (anti-clics répétés et scripts)."""
+
+    scope = "admin_sensitive_burst"
+
+
 class HasAdminPermission(BasePermission):
     """Vérifie `required_permission` (ou un dictionnaire par méthode HTTP) sur la vue."""
 

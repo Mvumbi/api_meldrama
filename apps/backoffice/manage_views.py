@@ -54,6 +54,7 @@ def _text(data, key, limit):
 # ======================================================================== Réglages
 class PlatformSettingsView(AdminAPIView):
     required_permission = {"GET": "series.view", "PATCH": "series.manage"}
+    sensitive_methods = ("PATCH",)
 
     def get(self, request):
         s = PlatformSettings.load()
@@ -243,6 +244,7 @@ class CountryListView(AdminAPIView):
 
 class CountryItemView(AdminAPIView):
     required_permission = "payments.manage"
+    sensitive_methods = ("PATCH",)
 
     def patch(self, request, pk):
         c = get_object_or_404(Country.objects.prefetch_related("operators"), pk=pk)
@@ -264,6 +266,7 @@ class CountryItemView(AdminAPIView):
 
 class OperatorItemView(AdminAPIView):
     required_permission = "payments.manage"
+    sensitive_methods = ("PATCH",)
 
     def patch(self, request, pk):
         op = get_object_or_404(Operator.objects.select_related("country"), pk=pk)
@@ -315,6 +318,7 @@ def _subscription(s, now):
 
 class SubscriptionListView(AdminAPIView):
     required_permission = {"GET": "users.view", "POST": "subscriptions.manage"}
+    sensitive_methods = ("POST",)
 
     def get(self, request):
         now = timezone.now()
@@ -362,6 +366,7 @@ class SubscriptionListView(AdminAPIView):
 
 class SubscriptionItemView(AdminAPIView):
     required_permission = "subscriptions.manage"
+    sensitive_methods = ("PATCH",)
 
     def patch(self, request, pk):
         """Retire l'accès : la période se termine maintenant (le paiement éventuel reste tracé)."""

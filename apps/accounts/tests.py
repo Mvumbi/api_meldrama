@@ -136,12 +136,22 @@ class AuthTests(APITestCase):
     def test_new_request_invalidates_previous_code(self):
         self.register()
         first = self._request_code()
+        cache.clear()  # une minute plus tard (délai minimal entre deux codes pour une même adresse)
         second = self._request_code()
         if first != second:
             res = self.client.post(reverse("auth-password-reset-verify"),
                                    {"email": "jacques@example.com", "code": first}, format="json")
             self.assertEqual(res.status_code, 400)
         self.assertEqual(PasswordResetCode.objects.filter(used_at__isnull=True).count(), 1)
+
+    def test_reset_code_not_resent_within_a_minute(self):
+        self.register()
+        mail.outbox.clear()
+        for _ in range(3):
+            res = self.client.post(reverse("auth-password-reset"), {"email": "jacques@example.com"}, format="json")
+            self.assertEqual(res.status_code, 200)  # réponse identique, mais un seul email envoyé
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("<html", mail.outbox[0].alternatives[0][0])  # version HTML jointe
 
     def test_change_password(self):
         data = self.register().data
