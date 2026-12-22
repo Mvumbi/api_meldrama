@@ -119,7 +119,7 @@ def validation_seconds_left(tx):
 
     if tx.gateway != "reeserva" or tx.status not in tx.OPEN_STATUSES or not tx.created_at:
         return None
-    deadline = tx.created_at + timedelta(minutes=settings.PAYMENT_PUSH_WAIT_MINUTES)
+    deadline = tx.created_at + timedelta(seconds=settings.PAYMENT_PUSH_WAIT_SECONDS)
     return max(0, int((deadline - timezone.now()).total_seconds()))
 
 
@@ -142,5 +142,7 @@ def transaction_payload(tx, subscription=None):
         "subscription": subscription,
         "sandbox": tx.environment in ("test", "sandbox"),
         "validation_seconds": validation_seconds_left(tx),
-        "validation_window": settings.PAYMENT_PUSH_WAIT_MINUTES * 60 if tx.gateway == "reeserva" else None,
+        "validation_window": settings.PAYMENT_PUSH_WAIT_SECONDS if tx.gateway == "reeserva" else None,
+        # Une nouvelle demande peut être renvoyée pour ce paiement Mobile Money (échoué, expiré ou annulé).
+        "can_retry": tx.gateway == "reeserva" and tx.status in (tx.STATUS_FAILED, tx.STATUS_EXPIRED, tx.STATUS_CANCELLED),
     }

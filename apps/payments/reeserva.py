@@ -103,7 +103,7 @@ def _sanitize(body):
     if not isinstance(body, dict):
         return {}
     clean = copy.deepcopy(body)
-    for field in ("phone_number", "payerPhone"):
+    for field in ("phone_number", "payerPhone", "phone"):
         if clean.get(field):
             clean[field] = _mask(clean[field])
     return clean
@@ -180,7 +180,8 @@ def _request(method, path, body=None, *, transaction=None, idempotency_key=None)
             message = " ; ".join(str(m) for m in message)
         _log_call(transaction, method, path, status, False, started, body, payload, message)
         logger.warning("Reeserva %s %s -> HTTP %s (%s)", method, path, status, error.get("code", ""))
-        raise ReeservaError(str(message), status=status, payload=payload, code=str(error.get("code") or "")) from None
+        raise ReeservaError(str(message), status=status, payload=payload,
+                            code=str(error.get("code") or payload.get("code") or "")) from None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         _log_call(transaction, method, path, status, False, started, body, {}, exc)
         logger.warning("Reeserva %s %s injoignable : %s", method, path, exc)
@@ -214,6 +215,26 @@ def collect(*, amount, currency, country, operator, phone, description, transact
     if settings.REESERVA_NOTIFY_URL:
         body["notify_url"] = settings.REESERVA_NOTIFY_URL
     return _request("POST", "/payments/collect", body, transaction=transaction, idempotency_key=idempotency_key)
+
+
+def fcf_recharge(*, country, amount, phone, operator, otp_code=""):
+    """Recharge du portefeuille FCF du pays (demande USSD/Mobile Money envoyée au téléphone).
+
+    Attention : Reeserva n'accepte pas de clé anti-doublon sur cette route ; ne jamais la rappeler
+    automatiquement (renvoi réseau) sous peine de double encaissement.
+    """
+    body = {"countryCode": country, "amount": int(amount), "phone": phone, "operator": operator}
+    if otp_code:
+        body["otpCode"] = otp_code
+    return _request("POST", "/payment-links/fcf-recharge", body)
+
+
+def fcf_withdraw(*, country, amount, phone, operator, recipient_name=""):
+    """Retrait du portefeuille FCF vers un téléphone Mobile Money (débit réservé immédiatement)."""
+    body = {"countryCode": country, "amount": int(amount), "phone": phone, "operator": operator}
+    if recipient_name:
+        body["recipientName"] = recipient_name[:80]
+    return _request("POST", "/payment-links/fcf-withdraw", body)
 
 
 def get_payment(payment_id, *, transaction=None):

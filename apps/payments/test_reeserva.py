@@ -168,8 +168,58 @@ class ReeservaTests(APITestCase):
     def test_countdown_seconds_for_validation(self):
         res, _ = self.start()
         out = res.json()
-        self.assertEqual(out["validation_window"], 180)
-        self.assertTrue(170 <= out["validation_seconds"] <= 180)
+        self.assertEqual(out["validation_window"], 60)
+        self.assertTrue(55 <= out["validation_seconds"] <= 60)
+
+    def _age(self, seconds):
+        Transaction.objects.update(created_at=timezone.now() - timedelta(seconds=seconds))
+
+    def _api(self, status="PENDING"):
+        tx = Transaction.objects.order_by("-id").first()
+        return mock.patch("apps.payments.reeserva.urllib.request.urlopen",
+                          return_value=FakeResponse(payment(tx, status=status)))
+
+    def test_unvalidated_push_fails_after_one_minute(self):
+        res, _ = self.start()
+        pid = res.json()["id"]
+        self._age(70)
+        with self._api("PENDING"):
+            out = self.client.get(f"/api/payments/{pid}/").json()
+        self.assertEqual(out["status"], "expired")
+        self.assertTrue(out["can_retry"])
+        # Validation tardive sur le téléphone : l'accès est quand même ouvert.
+        self.client.force_authenticate(None)
+        with self._api("COMPLETED"):
+            self.post_webhook()
+        self.assertEqual(Transaction.objects.get().status, "completed")
+        self.assertTrue(has_active_subscription(self.user))
+
+    def test_cancel_then_retry_sends_a_new_request(self):
+        res, _ = self.start()
+        pid = res.json()["id"]
+        with self._api("PENDING"):
+            out = self.client.post(f"/api/payments/{pid}/cancel/").json()
+        self.assertEqual(out["status"], "expired")
+        sent = []
+
+        def fake(req, timeout=None, **kw):
+            sent.append(req)
+            return FakeResponse({"success": True, "data": {"id": "pay_retry_2", "status": "PENDING"}}, 201)
+
+        with mock.patch("apps.payments.reeserva.urllib.request.urlopen", side_effect=fake):
+            res2 = self.client.post(f"/api/payments/{pid}/retry/")
+        self.assertEqual(res2.status_code, 201, res2.content)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(json.loads(sent[0].data)["phone_number"], "242061234567")
+        self.assertNotEqual(res2.json()["id"], pid)
+        self.assertEqual(Transaction.objects.count(), 2)
+
+    def test_cancel_does_not_cancel_a_paid_transaction(self):
+        res, _ = self.start()
+        pid = res.json()["id"]
+        with self._api("COMPLETED"):
+            out = self.client.post(f"/api/payments/{pid}/cancel/").json()
+        self.assertEqual(out["status"], "completed")
 
     def test_other_push_refused_while_one_is_pending(self):
         self.start()

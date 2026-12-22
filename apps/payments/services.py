@@ -265,6 +265,48 @@ def normalize_phone(country, raw, operator=None):
     return digits
 
 
+PUSH_GRACE_SECONDS = 5
+
+
+def expire_unvalidated_push(tx, *, reason="Demande non validée sur le téléphone dans le délai", cancelled=False):
+    """Mobile Money : la demande n'a pas été validée à temps (ou le client a annulé) → marquée expirée.
+
+    On garde le statut « expiré » (et non « annulé ») : si le client valide malgré tout sur son téléphone,
+    la confirmation tardive de Reeserva ouvre quand même l'accès (aucun client débité sans Premium).
+    """
+    if tx.gateway != reeserva.PROVIDER or tx.status not in Transaction.OPEN_STATUSES:
+        return tx
+    if not cancelled:
+        limit = tx.created_at + timedelta(seconds=settings.PAYMENT_PUSH_WAIT_SECONDS + PUSH_GRACE_SECONDS)
+        if timezone.now() < limit:
+            return tx
+    with db_transaction.atomic():
+        locked = Transaction.objects.select_for_update().get(pk=tx.pk)
+        if locked.status not in Transaction.OPEN_STATUSES:
+            return locked
+        old = locked.status
+        locked.status = Transaction.STATUS_EXPIRED
+        locked.failure_reason = ("Annulée par le client" if cancelled else reason)[:255]
+        locked.save(update_fields=["status", "failure_reason", "updated_at"])
+        log_event(locked, TransactionEvent.EXPIRED, locked.failure_reason)
+        log_event(locked, TransactionEvent.STATUS_CHANGED, f"{old} → {locked.status}", source="app")
+    return locked
+
+
+def retry_push(tx, *, ip=None, user_agent=""):
+    """Renvoie une nouvelle demande Mobile Money avec les mêmes offre, pays, opérateur et numéro."""
+    if tx.gateway != reeserva.PROVIDER or not tx.operator_id or not tx.phone:
+        raise PaymentError("Ce paiement ne peut pas être relancé. Choisis à nouveau ton offre.", 400, "NO_RETRY")
+    if tx.status == Transaction.STATUS_COMPLETED:
+        raise PaymentError("Ce paiement a déjà réussi.", 409, "ALREADY_PAID")
+    tx = expire_unvalidated_push(tx, cancelled=True) if tx.status in Transaction.OPEN_STATUSES else tx
+    return create_checkout(
+        user=tx.user, plan=tx.plan, country_code=tx.country_code, series=tx.series,
+        operator=tx.operator.code, phone=tx.phone, ip=ip, user_agent=user_agent,
+        client_reference=f"retry-{tx.public_id}-{timezone.now():%H%M%S}",
+    )
+
+
 def _reeserva_user_message(exc):
     code = (exc.code or "").upper()
     if code == "PROVIDER_UNSUPPORTED":
@@ -292,7 +334,7 @@ def _create_reeserva_checkout(*, user, plan, country_code, series, client_refere
 
     # Anti-doublon : une seule demande de paiement à la fois sur un téléphone. Tant que la précédente
     # attend la validation (code secret), on ne renvoie pas une deuxième demande qui pourrait être payée aussi.
-    window = timezone.now() - timedelta(minutes=settings.PAYMENT_PUSH_WAIT_MINUTES)
+    window = timezone.now() - timedelta(seconds=settings.PAYMENT_PUSH_WAIT_SECONDS)
     waiting = (Transaction.objects.filter(gateway=reeserva.PROVIDER, status__in=Transaction.OPEN_STATUSES,
                                           created_at__gte=window)
                .filter(Q(user=user) | Q(phone=full_phone)).order_by("-created_at").first())
@@ -301,7 +343,7 @@ def _create_reeserva_checkout(*, user, plan, country_code, series, client_refere
             return waiting  # même demande (double appui, page rechargée) : on reprend celle en cours
         raise PaymentError(
             "Une demande de paiement attend déjà d'être validée sur ce téléphone. Valide-la avec ton code secret "
-            f"ou patiente {settings.PAYMENT_PUSH_WAIT_MINUTES} minutes avant d'en relancer une.", 409, "PUSH_PENDING",
+            "ou patiente une minute avant d'en relancer une.", 409, "PUSH_PENDING",
         )
 
     currency = country.currency

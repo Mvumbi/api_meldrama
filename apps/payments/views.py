@@ -30,6 +30,8 @@ from .services import (
     PaymentError,
     confirm_card_with_provider,
     create_checkout,
+    expire_unvalidated_push,
+    retry_push,
     card_configured,
     card_provider_name,
     log_event,
@@ -128,7 +130,38 @@ class TransactionStatusView(APIView):
         tx = get_object_or_404(Transaction.objects.select_related("plan"), public_id=public_id, user=request.user)
         # Mobile Money : vérification plus fréquente pour confirmer l'accès dès la validation sur le téléphone.
         tx = refresh_from_provider(tx, min_interval_seconds=2 if tx.gateway == "reeserva" else 4)
+        # Délai de validation dépassé sans confirmation : échec (une validation tardive reste prise en compte).
+        tx = expire_unvalidated_push(tx)
         return Response(_payload(tx, request.user))
+
+
+class TransactionCancelView(APIView):
+    """Le client abandonne une demande Mobile Money en attente (bouton « Annuler »)."""
+
+    throttle_classes = [PaymentStatusThrottle]
+
+    def post(self, request, public_id):
+        tx = get_object_or_404(Transaction.objects.select_related("plan"), public_id=public_id, user=request.user)
+        # Dernière vérification : si le paiement vient d'être validé, on ne l'annule surtout pas.
+        tx = refresh_from_provider(tx, min_interval_seconds=0)
+        tx = expire_unvalidated_push(tx, cancelled=True)
+        return Response(_payload(tx, request.user))
+
+
+class TransactionRetryView(APIView):
+    """« Renvoyer la demande » : nouvelle demande Mobile Money avec les mêmes offre, opérateur et numéro."""
+
+    throttle_classes = [CheckoutBurstThrottle, CheckoutHourlyThrottle, CheckoutIPThrottle]
+
+    def post(self, request, public_id):
+        tx = get_object_or_404(
+            Transaction.objects.select_related("plan", "operator", "series", "user"), public_id=public_id, user=request.user,
+        )
+        try:
+            new_tx = retry_push(tx, ip=client_ip(request), user_agent=request.headers.get("User-Agent", ""))
+        except PaymentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status)
+        return Response(_payload(new_tx, request.user), status=status.HTTP_201_CREATED)
 
 
 SAFE_HEADERS = ("Monerail-Event-Id", "Monerail-Event-Type", "Monerail-Delivery-Attempt", "User-Agent", "Content-Type")

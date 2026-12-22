@@ -272,8 +272,9 @@ MAISHAPAY_CALLBACK_URL = env("MAISHAPAY_CALLBACK_URL", default="")
 PAYMENT_PENDING_MINUTES = max(5, env.int("PAYMENT_PENDING_MINUTES", default=60))
 PAYMENT_MAX_OPEN_PER_USER = env.int("PAYMENT_MAX_OPEN_PER_USER", default=3)
 PAYMENT_MAX_PER_DAY = env.int("PAYMENT_MAX_PER_DAY", default=15)
-# Mobile Money : délai pendant lequel une demande en attente sur un téléphone bloque une nouvelle demande.
-PAYMENT_PUSH_WAIT_MINUTES = max(1, env.int("PAYMENT_PUSH_WAIT_MINUTES", default=3))
+# Mobile Money : délai accordé pour valider la demande sur le téléphone (compte à rebours). Passé ce délai,
+# la demande est marquée échouée (une validation tardive reste prise en compte) et une nouvelle peut être envoyée.
+PAYMENT_PUSH_WAIT_SECONDS = min(600, max(30, env.int("PAYMENT_PUSH_WAIT_SECONDS", default=60)))
 PAYMENT_WEBHOOK_MAX_BYTES = env.int("PAYMENT_WEBHOOK_MAX_BYTES", default=65536)
 PAYMENT_ASYNC_PROCESSING = env.bool("PAYMENT_ASYNC_PROCESSING", default=True)
 PAYMENT_SUCCESS_URL = env("PAYMENT_SUCCESS_URL", default="")
