@@ -101,6 +101,17 @@ def get_video(guid: str) -> dict | None:
     return _request("GET", f"/videos/{urllib.parse.quote(guid, safe='')}")
 
 
+def reencode_video(guid: str) -> dict:
+    """Relance l'encodage d'une vidéo depuis son fichier original (applique le filigrane actuel de la bibliothèque).
+
+    Nécessite que Bunny ait gardé le fichier original (réglage « Keep original files » de la bibliothèque).
+    """
+    data = _request("POST", f"/videos/{urllib.parse.quote(guid, safe='')}/reencode")
+    if data is None:
+        raise BunnyError("Vidéo introuvable chez Bunny.")
+    return data
+
+
 def delete_video(guid: str) -> bool:
     """Supprime une vidéo chez Bunny. Ne lève jamais d'erreur : renvoie False si échec."""
     if not guid:
