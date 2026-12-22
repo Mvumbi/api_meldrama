@@ -48,6 +48,16 @@ class VerificationTests(APITestCase):
         # Le même code ne sert qu'une fois.
         res = self.client.post(reverse("auth-register-verify"), {"email": "awa@example.com", "code": code}, format="json")
         self.assertEqual(res.status_code, 400)
+        # Mail de bienvenue envoyé une seule fois, après la confirmation (jamais avant).
+        subjects = [m.subject for m in mail.outbox]
+        self.assertEqual(sum("Bienvenue" in s for s in subjects), 1)
+        welcome = next(m for m in mail.outbox if "Bienvenue" in m.subject)
+        self.assertIn("https://meldrama.com", welcome.body)
+        self.assertIn("Commencer à regarder", welcome.alternatives[0][0])
+
+    def test_no_welcome_before_confirmation(self):
+        self.register()
+        self.assertFalse(any("Bienvenue" in m.subject for m in mail.outbox))
 
     def test_wrong_code_and_attempt_limit(self):
         self.register()

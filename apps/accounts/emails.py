@@ -79,11 +79,26 @@ def code_allowed(purpose, email):
 
 
 # ---------------------------------------------------------------- Mise en page
-def _layout(title, paragraphs, code=None, note=""):
-    """Gabarit HTML simple, lisible dans Gmail, Outlook et sur téléphone (tableaux + styles en ligne)."""
+def _layout(title, paragraphs, code=None, note="", button=None, bullets=None):
+    """Gabarit HTML simple, lisible dans Gmail, Outlook et sur téléphone (tableaux + styles en ligne).
+    button : (texte, adresse) d'un bouton d'action ; bullets : liste de points courts."""
     body = "".join(
         f'<p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#2b2b33">{escape(p)}</p>' for p in paragraphs
     )
+    if bullets:
+        body += '<table role="presentation" cellspacing="0" cellpadding="0" style="margin:4px 0 18px">' + "".join(
+            '<tr><td style="vertical-align:top;padding:0 10px 10px 0;color:#e0262b;font-size:16px;line-height:1.5">●</td>'
+            f'<td style="padding:0 0 10px;font-size:15px;line-height:1.5;color:#2b2b33">{escape(b)}</td></tr>'
+            for b in bullets
+        ) + "</table>"
+    if button:
+        label, url = button
+        body += (
+            '<div style="margin:22px 0 8px;text-align:center">'
+            f'<a href="{escape(url, quote=True)}" style="display:inline-block;padding:14px 30px;border-radius:999px;'
+            'background:#e0262b;background-image:linear-gradient(90deg,#e0262b,#ff7a1a);color:#ffffff;'
+            f'font-size:16px;font-weight:700;text-decoration:none">{escape(label)}</a></div>'
+        )
     code_block = ""
     if code:
         code_block = (
@@ -190,6 +205,36 @@ def send_account_locked_notice(user):
     note = "Si ce n'était pas toi, c'est la bonne chose à faire : ton compte reste protégé."
     return _send("Ton compte MelDrama a été verrouillé", _text(lines[0], lines[1:], note=note),
                  _layout(title, lines, note=note), user.email)
+
+
+def send_welcome_email(user):
+    """Bienvenue, envoyé une seule fois : à la confirmation de l'adresse, ou à la création d'un compte
+    Google (l'adresse est alors déjà prouvée). Jamais à une adresse non confirmée."""
+    from apps.catalog.models import PlatformSettings
+
+    try:
+        free = PlatformSettings.load().free_episodes_count
+    except Exception:  # noqa: BLE001 - l'email part quand même, avec une formulation générique
+        free = 0
+    site = settings.SITE_URL.rstrip("/")
+    title = "Bienvenue sur MelDrama !"
+    lines = [
+        _hello(user),
+        "Ton compte est prêt. Merci de nous avoir rejoints ! Sur MelDrama, tu trouves des séries courtes et "
+        "intenses, pensées pour être regardées en plein écran sur ton téléphone : amour, trahisons, secrets "
+        "de famille et vengeances.",
+    ]
+    bullets = [
+        (f"Les {free} premiers épisodes de chaque série sont gratuits : lance-toi sans attendre."
+         if free else "Découvre les premiers épisodes gratuitement."),
+        "Ajoute tes séries préférées à « Ma liste » et reprends là où tu t'es arrêté, sur le site comme dans l'application.",
+        "Avec Premium, débloque tous les épisodes de toutes les séries, à la semaine, au mois ou à l'année.",
+        "Active les notifications pour être prévenu dès qu'une nouvelle série sort.",
+    ]
+    note = "Une question ? Réponds simplement à cet email, notre équipe te répondra."
+    text = _text(lines[0], lines[1:] + [f"• {b}" for b in bullets] + [f"Commencer à regarder : {site}"], note=note)
+    html = _layout(title, lines, note=note, button=("Commencer à regarder", site), bullets=bullets)
+    return _send("Bienvenue sur MelDrama 🎬", text, html, user.email)
 
 
 def send_test_email(to_email):

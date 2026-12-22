@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.core import mail
 from django.test import override_settings
 from django.utils import timezone
 from google.auth import crypt, jwt
@@ -82,6 +83,13 @@ class GoogleAuthTests(APITestCase):
         self.assertEqual(res.data["user"]["auth_providers"], ["google"])
         self.assertFalse(res.data["user"]["has_password"])
         self.assertTrue(SocialAccount.objects.filter(user=user, uid="g-1").exists())
+        self.assertEqual([m.to for m in mail.outbox if "Bienvenue" in m.subject], [["ami@gmail.com"]])
+
+    def test_no_welcome_on_next_login(self):
+        self.post(make_token())
+        mail.outbox.clear()
+        self.post(make_token())
+        self.assertFalse(any("Bienvenue" in m.subject for m in mail.outbox))
 
     def test_second_login_finds_account_by_google_id(self):
         self.post(make_token())

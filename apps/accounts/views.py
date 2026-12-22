@@ -21,6 +21,7 @@ from . import google_auth, lockout
 from .antibot import HONEYPOT_FIELD, RegisterDailyIPThrottle, RegisterIPThrottle, ResendIPThrottle, honeypot_filled
 from .emails import (
     code_allowed,
+    send_welcome_email,
     send_account_exists_notice,
     send_password_changed_notice,
     send_password_reset_code,
@@ -116,6 +117,7 @@ class RegisterView(RegisterThrottleMixin, generics.GenericAPIView):
         if not settings.EMAIL_VERIFICATION_REQUIRED:
             user = serializer.save()
             User.objects.filter(pk=user.pk).update(last_login=timezone.now())
+            send_welcome_email(user)
             return Response({**tokens_for(user), "user": UserSerializer(user).data}, status=status.HTTP_201_CREATED)
 
         existing = User.objects.filter(email__iexact=email).first()
@@ -163,8 +165,13 @@ class VerifyEmailView(AuthThrottleMixin, generics.GenericAPIView):
         now = timezone.now()
         with transaction.atomic():
             code.mark_used()
-            User.objects.filter(pk=user.pk).update(email_verified_at=now, last_login=now)
+            # Filtre sur « non confirmé » : deux validations simultanées n'envoient qu'un seul mail de bienvenue.
+            first_time = User.objects.filter(pk=user.pk, email_verified_at__isnull=True).update(
+                email_verified_at=now, last_login=now,
+            )
         user.refresh_from_db()
+        if first_time:
+            send_welcome_email(user)
         return Response({**tokens_for(user), "user": UserSerializer(user).data})
 
 
@@ -277,6 +284,7 @@ class GoogleAuthView(AuthThrottleMixin, generics.GenericAPIView):
 
         now = timezone.now()
         created = False
+        welcome = False  # mail de bienvenue : nouveau compte, ou première confirmation de l'adresse
         with transaction.atomic():
             social = (SocialAccount.objects.select_for_update().select_related("user")
                       .filter(provider=SocialAccount.PROVIDER_GOOGLE, uid=info["sub"]).first())
@@ -299,6 +307,7 @@ class GoogleAuthView(AuthThrottleMixin, generics.GenericAPIView):
                         user.full_name = info["name"]
                     user.save(update_fields=["password", "email_verified_at", "full_name"])
                     logout_everywhere(user)
+                    welcome = True
                 elif user.email_verified_at is None:
                     user.email_verified_at = now
                     user.save(update_fields=["email_verified_at"])
@@ -315,6 +324,8 @@ class GoogleAuthView(AuthThrottleMixin, generics.GenericAPIView):
         lockout.reset(user.email)
         user.refresh_from_db()
         logger.info("Connexion Google réussie (utilisateur %s, nouveau=%s)", user.pk, created)
+        if created or welcome:
+            send_welcome_email(user)
         return Response(
             {**tokens_for(user), "user": UserSerializer(user).data, "created": created},
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
