@@ -71,8 +71,11 @@ def is_configured():
 
 
 def key_mode():
-    """'live' ou 'test' selon la clé configurée."""
-    return "live" if str(settings.CHARIOW_API_KEY).startswith("sk_live_") else "test"
+    """'live' ou 'test' selon la clé configurée.
+
+    Les clés Chariow commencent par « sk_ » sans indiquer de mode : seule une clé « sk_test_… » est
+    considérée comme une clé de test."""
+    return "test" if str(settings.CHARIOW_API_KEY).startswith("sk_test_") else "live"
 
 
 def keys_problem():
