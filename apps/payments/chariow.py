@@ -41,7 +41,8 @@ PAID_STATUSES = {STATUS_COMPLETED, STATUS_SETTLED}
 # Événements Pulse utiles au paiement
 HANDLED_EVENTS = {"successful.sale", "failed.sale", "abandoned.sale"}
 
-SALE_ID = re.compile(r"^sal_[A-Za-z0-9]{4,60}$")
+# Identifiant de vente Chariow (ex. « SALE45B8DINH7N5JNS2 ») : lettres, chiffres, « _ » et « - » seulement.
+SALE_ID = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
 
 
 class ChariowError(Exception):

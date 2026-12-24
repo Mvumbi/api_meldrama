@@ -33,7 +33,7 @@ CHARIOW_KEYS = dict(
     CHARIOW_CURRENCY="USD",
     CHARIOW_PAYMENT_CURRENCY="",
 )
-SALE_ID = "sal_abc123XYZ"
+SALE_ID = "SALE45B8DINH7N5JNS2"  # format réel des ventes Chariow
 
 
 def sale(tx, status="completed", amount=None, currency="USD", product=None, sale_id=SALE_ID, revoked=False):
@@ -277,3 +277,9 @@ class ChariowTests(APITestCase):
         self.assertTrue(chariow.verify_signature(raw, sig))
         self.assertFalse(chariow.verify_signature(raw + b" ", sig))
         self.assertFalse(chariow.verify_signature(raw, "sha1=" + sig[7:]))
+
+    def test_sale_id_format(self):
+        self.assertTrue(chariow.SALE_ID.match("SALE45B8DINH7N5JNS2"))
+        self.assertTrue(chariow.SALE_ID.match("sal_abc123"))
+        self.assertFalse(chariow.SALE_ID.match("../sales"))
+        self.assertFalse(chariow.SALE_ID.match("SALE 1"))
