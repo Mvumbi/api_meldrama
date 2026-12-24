@@ -3,6 +3,7 @@
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db.models import Count, DateField, F, Q, Sum
 from django.db.models.functions import TruncDate, TruncMonth
@@ -128,6 +129,9 @@ CHANNELS = [
      "currencies": ["XAF", "XOF", "CDF"]},
     {"key": "card", "label": "Carte bancaire", "provider": "MaishaPay", "method": Transaction.METHOD_CARD,
      "currencies": ["USD"]},
+    # Page Chariow (Mobile Money ou carte, au choix du client) : montant dans la devise de la boutique Chariow.
+    {"key": "partner", "label": "Paiement Chariow", "provider": "Chariow", "method": Transaction.METHOD_PARTNER,
+     "currencies": [settings.CHARIOW_CURRENCY or "USD"]},
 ]
 CHANNEL_CURRENCIES = sorted({c for ch in CHANNELS for c in ch["currencies"]})
 

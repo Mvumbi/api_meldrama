@@ -126,7 +126,11 @@ class Transaction(models.Model):
 
     METHOD_MOBILE_MONEY = "mobile_money"
     METHOD_CARD = "card"
-    METHOD_CHOICES = [(METHOD_MOBILE_MONEY, "Mobile Money"), (METHOD_CARD, "Carte bancaire")]
+    # Page de paiement du partenaire Chariow : le client y choisit lui-même Mobile Money ou carte.
+    METHOD_PARTNER = "partner"
+    METHOD_CHOICES = [
+        (METHOD_MOBILE_MONEY, "Mobile Money"), (METHOD_CARD, "Carte bancaire"), (METHOD_PARTNER, "Paiement Chariow"),
+    ]
 
     STATUS_PENDING = "pending"
     STATUS_PROCESSING = "processing"

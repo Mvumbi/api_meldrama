@@ -1,4 +1,4 @@
-"""Encaissements séparés par canal : Mobile Money en XAF/XOF/CDF, carte en USD uniquement."""
+"""Encaissements séparés par canal : Mobile Money en XAF/XOF/CDF, carte en USD, page Chariow."""
 
 from django.utils import timezone
 
@@ -22,8 +22,10 @@ class ChannelTests(BaseAdminTest):
         self.tx("card", "USD", 82)          # 0,82 USD (centimes)
         self.tx("card", "XAF", 500)         # ancien prestataire : exclu
         self.tx("mobile_money", "GHS", 10)  # devise non prise en charge : exclue
+        self.tx("partner", "USD", 300)      # page Chariow : 3,00 USD
         channels = stats.revenue_channels(Transaction.objects.all())
-        mm, card = channels
+        mm, card, partner = channels
+        self.assertEqual((partner["key"], partner["count"], partner["currencies"][0]["amount"]), ("partner", 1, 3.0))
         self.assertEqual([c["currency"] for c in mm["currencies"]], ["XAF", "XOF", "CDF"])
         self.assertEqual([c["currency"] for c in card["currencies"]], ["USD"])
         xaf = mm["currencies"][0]
@@ -37,5 +39,5 @@ class ChannelTests(BaseAdminTest):
         res = self.client.get("/api/admin/overview/")
         self.assertEqual(res.status_code, 200)
         keys = [c["key"] for c in res.data["kpis"]["channels"]]
-        self.assertEqual(keys, ["mobile_money", "card"])
+        self.assertEqual(keys, ["mobile_money", "card", "partner"])
         self.assertIn("USD", res.data["charts"]["revenue_by_currency"])

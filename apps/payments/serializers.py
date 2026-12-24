@@ -83,7 +83,16 @@ class CheckoutSerializer(serializers.Serializer):
         return Series.objects.filter(slug=value, is_published=True).first()
 
     def validate(self, attrs):
-        if attrs.get("method") == Transaction.METHOD_CARD:
+        from .services import partner_checkout_enabled
+
+        method = attrs.get("method")
+        if method == Transaction.METHOD_PARTNER or (not method and partner_checkout_enabled()):
+            # Page Chariow : seule l'offre est demandée (pays + numéro uniquement si le profil n'en a pas).
+            if attrs.get("phone") and not attrs.get("country"):
+                raise serializers.ValidationError({"country": "Choisis le pays de ton numéro."})
+            attrs["method"] = Transaction.METHOD_PARTNER
+            return attrs
+        if method == Transaction.METHOD_CARD:
             # MaishaPay : type de carte et nom du titulaire demandés dans l'app.
             errors = {}
             if not attrs.get("card_provider"):
@@ -137,6 +146,8 @@ def transaction_payload(tx, subscription=None):
         "redirect_url": tx.checkout_url or None,
         # "ussd" : le client valide sur son téléphone (aucune page à ouvrir) ; "redirect" : page sécurisée.
         "flow": "ussd" if tx.gateway == "reeserva" else "redirect",
+        # Page de paiement du partenaire (Chariow) : Mobile Money ou carte, au choix du client.
+        "partner": "Chariow" if tx.gateway == "chariow" else None,
         "phone": tx.masked_phone if tx.gateway == "reeserva" else None,
         "operator": tx.operator.name if tx.gateway == "reeserva" and tx.operator_id else None,
         "subscription": subscription,

@@ -290,6 +290,19 @@ MAISHAPAY_GATEWAY_MODE = env("MAISHAPAY_GATEWAY_MODE", default="0")  # 0 = bac �
 MAISHAPAY_TIMEOUT = env.int("MAISHAPAY_TIMEOUT", default=25)
 # Adresse publique de l'API où MaishaPay renvoie le client après la carte (la référence y est ajoutée).
 MAISHAPAY_CALLBACK_URL = env("MAISHAPAY_CALLBACK_URL", default="")
+# Chariow — page de paiement sécurisée du partenaire (Mobile Money ET carte, choisis sur la page Chariow).
+# Dès que la clé, le secret de la Pulse et les produits sont renseignés, le site et l'app utilisent ce
+# parcours : clic sur l'offre → redirection vers Chariow → retour sur MelDrama → accès vérifié côté serveur.
+CHARIOW_ENABLED = env.bool("CHARIOW_ENABLED", default=True)
+CHARIOW_BASE_URL = env("CHARIOW_BASE_URL", default="https://api.chariow.com/v1")
+CHARIOW_API_KEY = env("CHARIOW_API_KEY", default="")  # sk_live_… (droits checkout.write et sales.read)
+CHARIOW_PULSE_SECRET = env("CHARIOW_PULSE_SECRET", default="")  # whsec_… (Automation → Pulses → Signing secret)
+# Offre MelDrama → produit Chariow (de type « Licence », pour pouvoir racheter) : weekly=prd_…,monthly=prd_…,yearly=prd_…
+CHARIOW_PRODUCTS = env("CHARIOW_PRODUCTS", default="")
+# Devise des produits dans la boutique Chariow (montant contrôlé à la confirmation) ; vide = pas de conversion demandée.
+CHARIOW_CURRENCY = env("CHARIOW_CURRENCY", default="USD").strip().upper()
+CHARIOW_PAYMENT_CURRENCY = env("CHARIOW_PAYMENT_CURRENCY", default="").strip().upper()
+CHARIOW_TIMEOUT = env.int("CHARIOW_TIMEOUT", default=25)
 # Délai maximal d'un paiement en attente (minutes, 5 au minimum).
 PAYMENT_PENDING_MINUTES = max(5, env.int("PAYMENT_PENDING_MINUTES", default=60))
 PAYMENT_MAX_OPEN_PER_USER = env.int("PAYMENT_MAX_OPEN_PER_USER", default=3)

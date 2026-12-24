@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from io import BytesIO
 from pathlib import Path
 
+from django.conf import settings
 from django.utils import timezone
 
 from apps.payments.models import Transaction
@@ -40,6 +41,7 @@ STATUS_COLORS = {
 CHANNELS = [
     ("Mobile Money", "Reeserva", Transaction.METHOD_MOBILE_MONEY, ("XAF", "XOF", "CDF")),
     ("Carte bancaire", "MaishaPay", Transaction.METHOD_CARD, ("USD",)),
+    ("Paiement Chariow", "Chariow", Transaction.METHOD_PARTNER, (settings.CHARIOW_CURRENCY or "USD",)),
 ]
 
 

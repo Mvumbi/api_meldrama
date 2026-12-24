@@ -14,7 +14,7 @@ from rest_framework.views import APIView
 
 from apps.subscriptions.services import subscription_status
 
-from . import maishapay, monerails, reeserva
+from . import chariow, maishapay, monerails, reeserva
 from .models import Transaction, TransactionEvent, WebhookEvent
 from .security import (
     CheckoutBurstThrottle,
@@ -34,7 +34,10 @@ from .services import (
     retry_push,
     card_configured,
     card_provider_name,
+    chariow_find_transaction,
     log_event,
+    partner_checkout_enabled,
+    process_chariow_webhook,
     mobile_money_provider_name,
     find_transaction,
     payable_countries,
@@ -46,7 +49,7 @@ from .services import (
 )
 
 logger = logging.getLogger("apps.payments")
-COUNTRIES_CACHE_KEY = "payments:countries:v6"
+COUNTRIES_CACHE_KEY = "payments:countries:v7"
 
 
 def _payload(tx, user):
@@ -87,6 +90,10 @@ class CountriesView(APIView):
                 "mobile_money_flow": "ussd" if provider == reeserva.PROVIDER else "redirect",
                 # Carte bancaire : tous les pays, page sécurisée MaishaPay (CyberSource).
                 **_card_options(),
+                # "partner" : un clic sur l'offre suffit, le client paie sur la page sécurisée Chariow
+                # (Mobile Money ou carte) puis revient sur MelDrama. Sinon : parcours Mobile Money / carte ci-dessus.
+                "checkout_flow": "partner" if partner_checkout_enabled() else "direct",
+                "partner_name": "Chariow" if partner_checkout_enabled() else None,
             }
             cache.set(COUNTRIES_CACHE_KEY, data, 600)
         return Response(data)
@@ -353,5 +360,68 @@ class ReeservaWebhookView(APIView):
         if not mismatch and event_type in REESERVA_HANDLED_EVENTS:
             run_in_background(process_reeserva_webhook, webhook.pk)
         elif not mismatch:
+            WebhookEvent.objects.filter(pk=webhook.pk).update(status=WebhookEvent.STATUS_IGNORED, error="Événement non géré")
+        return Response({"detail": "OK"})
+
+
+CHARIOW_SAFE_HEADERS = ("X-Pulse-Delivery-Id", "X-Pulse-Event", "User-Agent", "Content-Type")
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ChariowWebhookView(APIView):
+    """Pulses Chariow (successful.sale, failed.sale, abandoned.sale) : signature HMAC vérifiée, chaque
+    livraison traitée une seule fois, et l'état réel de la vente toujours redemandé à l'API Chariow.
+
+    Chariow attend une réponse 2xx en moins de 30 s et désactive la Pulse après 5 échecs : on répond
+    tout de suite et on traite juste après.
+    """
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [WebhookThrottle]
+
+    def post(self, request):
+        ip = client_ip(request)
+        length = int(request.META.get("CONTENT_LENGTH") or 0)
+        if length > settings.PAYMENT_WEBHOOK_MAX_BYTES:
+            logger.warning("Pulse Chariow trop volumineuse (%s octets) depuis %s", length, ip)
+            return Response({"detail": "Payload too large"}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+        raw = request.body
+        headers = {h: request.headers.get(h, "")[:200] for h in CHARIOW_SAFE_HEADERS if request.headers.get(h)}
+        try:
+            payload = json.loads(raw.decode())
+            if not isinstance(payload, dict):
+                raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+
+        valid = chariow.verify_signature(raw, request.headers.get("X-Chariow-Signature", ""))
+        if not valid or payload is None:
+            WebhookEvent.objects.create(
+                status=WebhookEvent.STATUS_REJECTED, signature_valid=valid, headers=headers, ip_address=ip,
+                payload={"raw": raw[:500].decode(errors="replace")} if valid else {},
+                error="Signature invalide" if not valid else "Contenu illisible",
+            )
+            logger.warning("Pulse Chariow refusée depuis %s", ip)
+            return Response({"detail": "Invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+
+        event_type = str(payload.get("event") or request.headers.get("X-Pulse-Event") or "")[:50]
+        sale = payload.get("sale") if isinstance(payload.get("sale"), dict) else {}
+        reference = str(sale.get("id") or "")[:64]
+        delivery = str(request.headers.get("X-Pulse-Delivery-Id") or "")[:100]
+        event_id = f"ch:{delivery or event_type + ':' + reference}"[:120]
+        tx = chariow_find_transaction(payload)
+        try:
+            with db_transaction.atomic():
+                webhook = WebhookEvent.objects.create(
+                    event_id=event_id, event_type=event_type, environment=chariow.key_mode(), reference=reference,
+                    transaction=tx, signature_valid=True, status=WebhookEvent.STATUS_RECEIVED,
+                    payload=chariow.scrub(payload), headers=headers, ip_address=ip,
+                )
+        except IntegrityError:
+            return Response({"detail": "Déjà reçu"})
+        if event_type in chariow.HANDLED_EVENTS:
+            run_in_background(process_chariow_webhook, webhook.pk)
+        else:
             WebhookEvent.objects.filter(pk=webhook.pk).update(status=WebhookEvent.STATUS_IGNORED, error="Événement non géré")
         return Response({"detail": "OK"})

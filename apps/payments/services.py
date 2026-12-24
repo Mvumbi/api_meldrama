@@ -11,6 +11,10 @@ code secret → Reeserva confirme (webhook signé, puis vérification GET /payme
 
 Carte bancaire (tous les pays) : montant en dollars (prix de l'offre) → page MaishaPay (CyberSource) →
 retour du client sur notre callback → vérification auprès de l'API MaishaPay → accès Premium.
+
+Chariow (prioritaire dès qu'il est configuré) : clic sur l'offre → page sécurisée Chariow, où le client
+choisit Mobile Money ou carte → retour sur MelDrama → Pulse signée → vérification GET /sales/{id}
+(produit, statut, montant, devise) → accès Premium.
 """
 
 import logging
@@ -27,8 +31,8 @@ from apps.subscriptions.models import PricingSettings
 from apps.subscriptions.pricing import local_amount, rate_for
 from apps.subscriptions.services import grant_subscription
 
-from . import maishapay, monerails, reeserva
-from .models import Country, Transaction, TransactionEvent, WebhookEvent
+from . import chariow, maishapay, monerails, reeserva
+from .models import CENT_CURRENCIES, Country, Transaction, TransactionEvent, WebhookEvent
 
 logger = logging.getLogger("apps.payments")
 
@@ -119,6 +123,14 @@ def create_checkout(*, user, plan, country_code="", series=None, client_referenc
     - Mobile Money Reeserva : opérateur et numéro choisis dans l'app, validation sur le téléphone.
     - Mobile Money Monerails : page sécurisée où le client choisit son opérateur.
     """
+    if method == Transaction.METHOD_PARTNER or (not method and partner_checkout_enabled()):
+        return _with_checkout_guards(
+            user, client_reference,
+            lambda: _create_chariow_checkout(
+                user=user, plan=plan, series=series, client_reference=client_reference, ip=ip,
+                user_agent=user_agent, phone=phone, phone_country=(country_code or "").upper()[:2],
+            ),
+        )
     card = method == Transaction.METHOD_CARD
     configured = card_configured() if card else mobile_money_configured()
     if not configured or not settings.PAYMENT_SUCCESS_URL:
@@ -215,6 +227,301 @@ def _create_checkout(*, user, plan, country_code, series, client_reference, ip, 
         raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 503)
     log_event(tx, TransactionEvent.SENT, tx.reference, mode=tx.environment)
     return tx
+
+
+# ------------------------------------------------------------------ Chariow (page du partenaire)
+
+
+def partner_checkout_enabled():
+    """Parcours « page partenaire » (Chariow) actif : le site et l'app l'utilisent à la place des autres."""
+    return bool(settings.CHARIOW_ENABLED and chariow.is_configured() and settings.PAYMENT_SUCCESS_URL)
+
+
+def _with_checkout_guards(user, client_reference, create):
+    """Garde-fous communs : même clé anti-doublon → même transaction, un paiement à la fois, limites."""
+    if client_reference:
+        existing = Transaction.objects.filter(
+            user=user, client_reference=client_reference, created_at__gte=timezone.now() - timedelta(minutes=30)
+        ).exclude(status=Transaction.STATUS_FAILED).first()
+        if existing:
+            return existing
+    lock_key = f"payments:checkout-lock:{user.pk}"
+    if not cache.add(lock_key, 1, timeout=30):
+        raise PaymentError("Un paiement est déjà en cours de création.", 429, "IN_PROGRESS")
+    try:
+        _guard_against_abuse(user)
+        return create()
+    finally:
+        cache.delete(lock_key)
+
+
+def partner_charge(plan):
+    """(montant, devise) attendus pour l'offre dans la boutique Chariow : centimes de dollar, ou F CFA / FC."""
+    currency = settings.CHARIOW_CURRENCY or "USD"
+    if currency in CENT_CURRENCIES:
+        return maishapay.cents(plan.price_usd), currency
+    pricing = PricingSettings.load()
+    if rate_for(currency, pricing) is None:
+        raise PaymentError("Le paiement n'est pas encore disponible. Réessaie un peu plus tard.", 503, "NOT_CONFIGURED")
+    return local_amount(plan.price_usd, pricing, currency), currency
+
+
+def _split_name(user):
+    parts = (user.full_name or "").split()
+    first = parts[0] if parts else "Client"
+    last = " ".join(parts[1:]) if len(parts) > 1 else "MelDrama"
+    return first[:50], last[:50]
+
+
+def partner_phone(user, raw_phone="", raw_country=""):
+    """Téléphone pour Chariow : (numéro national, pays ISO). Celui saisi maintenant, sinon celui du profil.
+
+    Renvoie (numéro, pays, numéro international à enregistrer dans le profil ou "")."""
+    if raw_phone:
+        country_code = (raw_country or "").upper()
+        if len(country_code) != 2 or not country_code.isalpha():
+            raise PaymentError("Choisis le pays de ton numéro.", 400, "BAD_PHONE")
+        country = Country.objects.filter(code=country_code).first()
+        if country is not None:
+            national = normalize_phone(country, raw_phone)
+            return national, country.code, f"{country.dial_code}{national}"
+        digits = "".join(ch for ch in str(raw_phone) if ch.isdigit())
+        if not 6 <= len(digits) <= 15:
+            raise PaymentError("Numéro invalide.", 400, "BAD_PHONE")
+        return digits, country_code, ""
+    stored = "".join(ch for ch in str(user.phone or "") if ch.isdigit())
+    if stored:
+        # Indicatif le plus long qui correspond (ex. +242 avant +24).
+        for country in sorted(Country.objects.all(), key=lambda c: -len(c.dial_code)):
+            dial = country.dial_code.lstrip("+")
+            if stored.startswith(dial) and len(stored) > len(dial) + 5:
+                try:
+                    return normalize_phone(country, stored), country.code, ""
+                except PaymentError:
+                    break
+    raise PaymentError(
+        "Indique ton numéro de téléphone : il sert au reçu et au paiement Mobile Money sur la page sécurisée.",
+        400, "PHONE_REQUIRED",
+    )
+
+
+def _create_chariow_checkout(*, user, plan, series, client_reference, ip, user_agent, phone="", phone_country=""):
+    if not partner_checkout_enabled():
+        raise PaymentError("Le paiement n'est pas encore disponible. Réessaie un peu plus tard.", 503, "NOT_CONFIGURED")
+    product_id = chariow.product_for(plan)
+    if not product_id:
+        raise PaymentError("Cette offre n'est pas encore disponible au paiement.", 503, "NOT_CONFIGURED")
+    national, country_code, to_save = partner_phone(user, phone, phone_country)
+    if to_save and not user.phone:
+        type(user).objects.filter(pk=user.pk, phone="").update(phone=to_save[:20])
+    amount, currency = partner_charge(plan)
+    country = Country.objects.filter(code=country_code).first()
+    tx = Transaction.objects.create(
+        user=user, plan=plan, series=series, method=Transaction.METHOD_PARTNER, country=country,
+        country_code=country_code, gateway=chariow.PROVIDER, amount=amount, currency=currency,
+        amount_usd=plan.price_usd, client_reference=client_reference[:64], ip_address=ip,
+        user_agent=(user_agent or "")[:255],
+    )
+    log_event(tx, TransactionEvent.CREATED, f"{plan.name} · {plan.price_usd} $ · page Chariow", product=product_id)
+    first, last = _split_name(user)
+    separator = "&" if "?" in settings.PAYMENT_SUCCESS_URL else "?"
+    redirect = f"{settings.PAYMENT_SUCCESS_URL}{separator}tx={tx.public_id}&mode=partner"
+    metadata = {"transaction_id": str(tx.public_id), "user_id": str(user.pk), "plan": plan.code}
+    if series is not None:
+        metadata["series"] = series.slug
+    try:
+        data = chariow.init_checkout(
+            product_id=product_id, email=user.email, first_name=first, last_name=last,
+            phone_number=national, phone_country=country_code, redirect_url=redirect, metadata=metadata,
+            customer_ip=ip, transaction=tx,
+        )
+    except chariow.ChariowError as exc:
+        tx.status = Transaction.STATUS_FAILED
+        tx.failure_reason = str(exc)[:255]
+        tx.save(update_fields=["status", "failure_reason", "updated_at"])
+        log_event(tx, TransactionEvent.PROVIDER_ERROR, str(exc), http_status=exc.status)
+        if exc.status in (400, 422) and "phone" in str(exc).lower():
+            raise PaymentError("Numéro de téléphone refusé par notre partenaire : vérifie-le.", 400, "BAD_PHONE") from exc
+        raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 503) from exc
+
+    step = str(data.get("step") or "")
+    purchase = data.get("purchase") if isinstance(data.get("purchase"), dict) else {}
+    payment = data.get("payment") if isinstance(data.get("payment"), dict) else {}
+    tx.reference = str(purchase.get("id") or "")[:64]
+    tx.checkout_url = _safe_url(payment.get("checkout_url"))
+    tx.provider_status = str(purchase.get("status") or step)[:30]
+    tx.provider_gateway = f"{chariow.PROVIDER}:{str(payment.get('gateway') or '')[:20]}".rstrip(":")
+    tx.environment = chariow.key_mode()
+    tx.save()
+    if step == "payment" and tx.reference and tx.checkout_url:
+        log_event(tx, TransactionEvent.SENT, tx.reference, mode=tx.environment)
+        return tx
+    if step == "completed" and tx.reference:
+        # Total nul (remise de 100 %) : on vérifie tout de même la vente avant d'ouvrir l'accès.
+        log_event(tx, TransactionEvent.SENT, tx.reference, mode=tx.environment, step=step)
+        return confirm_chariow(tx, source="checkout")
+    tx.status = Transaction.STATUS_FAILED
+    tx.failure_reason = (str(data.get("message") or "") or f"Réponse Chariow inattendue ({step or 'vide'})")[:255]
+    tx.save(update_fields=["status", "failure_reason", "updated_at"])
+    log_event(tx, TransactionEvent.PROVIDER_ERROR, tx.failure_reason)
+    raise PaymentError("Le paiement n'a pas pu être lancé. Réessaie dans un instant.", 503)
+
+
+CHARIOW_STATUS = {
+    chariow.STATUS_INITIATED: Transaction.STATUS_PENDING,
+    chariow.STATUS_AWAITING: Transaction.STATUS_PENDING,
+    chariow.STATUS_COMPLETED: Transaction.STATUS_COMPLETED,
+    chariow.STATUS_SETTLED: Transaction.STATUS_COMPLETED,
+    chariow.STATUS_FAILED: Transaction.STATUS_FAILED,
+    chariow.STATUS_ABANDONED: Transaction.STATUS_EXPIRED,
+}
+
+
+def _minor(value, currency):
+    """Montant Chariow (Decimal) → unités enregistrées (centimes pour le dollar)."""
+    if value is None:
+        return None
+    return int((value * 100).to_integral_value()) if currency in CENT_CURRENCIES else int(value.to_integral_value())
+
+
+def _chariow_problem(tx, sale):
+    """Contrôles avant d'ouvrir l'accès : identifiant, produit de l'offre, accès non révoqué, devise, montant."""
+    if str(sale.get("id") or "") != tx.reference:
+        return f"Vente Chariow {sale.get('id')} différente de {tx.reference}"
+    product = sale.get("product") if isinstance(sale.get("product"), dict) else {}
+    expected_product = chariow.product_for(tx.plan)
+    if not expected_product or str(product.get("id") or "") != expected_product:
+        return f"Produit {product.get('id') or '?'} différent de celui de l'offre {tx.plan.code}"
+    if sale.get("is_access_revoked") is True:
+        return "Accès révoqué chez Chariow (remboursement ?)"
+    money = sale.get("amount")
+    currency = chariow.amount_currency(money)
+    if currency and currency != tx.currency:
+        return f"Devise reçue {currency} au lieu de {tx.currency}"
+    received = _minor(chariow.amount_value(money), tx.currency)
+    if received is None or received < tx.amount:
+        return f"Montant reçu {received} inférieur au prix {tx.amount}"
+    return ""
+
+
+@db_transaction.atomic
+def apply_chariow_sale(tx_id, sale, source="api"):
+    """Applique l'état confirmé par l'API Chariow. Idempotent : une transaction n'active qu'une période."""
+    tx = Transaction.objects.select_for_update().select_related("plan", "user").get(pk=tx_id)
+    now = timezone.now()
+    provider_status = str(sale.get("status") or "").lower()[:30]
+    new_status = CHARIOW_STATUS.get(provider_status)
+    old_status = tx.status
+    tx.last_checked_at = now
+    tx.provider_status = provider_status or tx.provider_status
+    payment = sale.get("payment") if isinstance(sale.get("payment"), dict) else {}
+    if payment.get("gateway"):
+        method = str(payment.get("method") or "")[:20]
+        tx.provider_gateway = f"{chariow.PROVIDER}:{str(payment['gateway'])[:20]}" + (f":{method}" if method else "")
+    # Payé après notre délai (client lent, page restée ouverte) : il a payé, il doit avoir son accès.
+    late_success = old_status == Transaction.STATUS_EXPIRED and new_status == Transaction.STATUS_COMPLETED
+
+    if tx.is_final and not late_success:
+        if tx.status == Transaction.STATUS_COMPLETED and sale.get("is_access_revoked") is True:
+            log_event(tx, TransactionEvent.VERIFICATION_FAILED, "Accès révoqué chez Chariow après coup", source=source)
+            logger.error("Transaction %s : accès révoqué chez Chariow après paiement", tx.public_id)
+    elif new_status == Transaction.STATUS_COMPLETED:
+        if late_success:
+            log_event(tx, TransactionEvent.STATUS_CHANGED, "Paiement confirmé par Chariow après expiration", source=source)
+        problem = _chariow_problem(tx, sale)
+        tx.amount_received = _minor(chariow.amount_value(sale.get("amount")), tx.currency)
+        settlement = sale.get("settlement") if isinstance(sale.get("settlement"), dict) else {}
+        fee = _minor(chariow.amount_value(settlement.get("service_fee")), tx.currency)
+        if fee is not None:
+            tx.fees = fee
+        if problem:
+            tx.status = Transaction.STATUS_FAILED
+            tx.failure_reason = problem[:255]
+            event = TransactionEvent.AMOUNT_MISMATCH if "Montant" in problem else TransactionEvent.VERIFICATION_FAILED
+            log_event(tx, event, problem, source=source)
+            logger.error("Transaction Chariow %s refusée : %s", tx.public_id, problem)
+        else:
+            if tx.amount_received is not None:
+                tx.net_amount = max(0, tx.amount_received - (tx.fees or 0))
+            tx.subscription = grant_subscription(tx.user, tx.plan, amount_paid=tx.amount)
+            tx.status = Transaction.STATUS_COMPLETED
+            tx.completed_at = now
+            log_event(
+                tx, TransactionEvent.SUBSCRIPTION_GRANTED,
+                f"Accès jusqu'au {timezone.localtime(tx.subscription.end_at):%d/%m/%Y %H:%M}",
+                subscription_id=tx.subscription.pk, provider_reference=tx.reference,
+            )
+    elif new_status == Transaction.STATUS_FAILED:
+        tx.status = Transaction.STATUS_FAILED
+        error = payment.get("failure_error") if isinstance(payment.get("failure_error"), dict) else {}
+        reason = str(error.get("customer_message") or error.get("code") or "").strip()
+        tx.failure_reason = (reason or "Paiement refusé sur la page Chariow")[:255]
+    elif new_status == Transaction.STATUS_EXPIRED:
+        tx.status = Transaction.STATUS_EXPIRED
+        tx.failure_reason = "Paiement abandonné sur la page Chariow"
+        log_event(tx, TransactionEvent.EXPIRED, "Vente abandonnée chez Chariow", source=source)
+    elif tx.created_at < now - timedelta(minutes=settings.PAYMENT_PENDING_MINUTES):
+        tx.status = Transaction.STATUS_EXPIRED
+        log_event(tx, TransactionEvent.EXPIRED, "Délai de paiement dépassé")
+
+    tx.save()
+    if tx.status != old_status:
+        log_event(tx, TransactionEvent.STATUS_CHANGED, f"{old_status} → {tx.status}", source=source)
+    return tx
+
+
+def confirm_chariow(tx, source="api"):
+    sale = chariow.get_sale(tx.reference, transaction=tx)
+    return apply_chariow_sale(tx.pk, sale, source=source)
+
+
+def chariow_find_transaction(payload):
+    """Transaction liée à une Pulse : identifiant de la vente, ou notre identifiant dans custom_metadata."""
+    sale = payload.get("sale") if isinstance(payload.get("sale"), dict) else {}
+    sale_id = str(sale.get("id") or "")[:64]
+    if sale_id:
+        tx = Transaction.objects.filter(reference=sale_id, gateway=chariow.PROVIDER).first()
+        if tx:
+            return tx
+    meta = sale.get("custom_metadata") if isinstance(sale.get("custom_metadata"), dict) else {}
+    public_id = str(meta.get("transaction_id") or "")
+    if public_id:
+        try:
+            tx = Transaction.objects.filter(public_id=public_id, gateway=chariow.PROVIDER).first()
+        except Exception:  # valeur qui n'est pas un UUID
+            return None
+        # Rattachement par métadonnée seulement si la vente n'est pas déjà liée à une autre transaction.
+        if tx and (not tx.reference or tx.reference == sale_id):
+            if sale_id and not tx.reference:
+                Transaction.objects.filter(pk=tx.pk, reference="").update(reference=sale_id)
+                tx.reference = sale_id
+            return tx
+    return None
+
+
+def process_chariow_webhook(webhook_id):
+    """Pulse Chariow valide : on redemande toujours l'état réel de la vente à l'API Chariow."""
+    webhook = WebhookEvent.objects.filter(pk=webhook_id).select_related("transaction").first()
+    if webhook is None:
+        return
+    tx = webhook.transaction
+    try:
+        if tx is None or not tx.reference:
+            webhook.status = WebhookEvent.STATUS_IGNORED
+            webhook.error = "Transaction inconnue"
+        else:
+            log_event(tx, TransactionEvent.WEBHOOK, webhook.event_type, webhook_id=webhook.pk)
+            confirm_chariow(tx, source="webhook")
+            webhook.status = WebhookEvent.STATUS_PROCESSED
+    except chariow.ChariowError as exc:
+        webhook.status = WebhookEvent.STATUS_ERROR
+        webhook.error = str(exc)[:255]
+    except Exception as exc:  # tracé, jamais silencieux
+        logger.exception("Erreur de traitement de la Pulse Chariow %s", webhook_id)
+        webhook.status = WebhookEvent.STATUS_ERROR
+        webhook.error = str(exc)[:255]
+    webhook.processed_at = timezone.now()
+    webhook.save(update_fields=["status", "error", "processed_at"])
 
 
 # ------------------------------------------------------------------ Carte bancaire : prestataire
@@ -814,11 +1121,11 @@ def confirm_with_provider(tx, source="api"):
 
 def refresh_from_provider(tx, min_interval_seconds=4, source="app"):
     """Revérifie une transaction ouverte auprès du prestataire (au plus toutes les quelques secondes)."""
-    if tx.gateway not in (PROVIDER, maishapay.PROVIDER, reeserva.PROVIDER):
+    if tx.gateway not in (PROVIDER, maishapay.PROVIDER, reeserva.PROVIDER, chariow.PROVIDER):
         return tx
     if tx.is_final and not _late_candidate(tx):
         return tx
-    if tx.gateway in (PROVIDER, reeserva.PROVIDER) and not tx.reference:
+    if tx.gateway in (PROVIDER, reeserva.PROVIDER, chariow.PROVIDER) and not tx.reference:
         return tx
     if tx.last_checked_at and tx.last_checked_at > timezone.now() - timedelta(seconds=min_interval_seconds):
         return tx
@@ -827,16 +1134,19 @@ def refresh_from_provider(tx, min_interval_seconds=4, source="app"):
             return confirm_card_with_provider(tx, source=source)
         if tx.gateway == reeserva.PROVIDER:
             return confirm_reeserva(tx, source=source)
+        if tx.gateway == chariow.PROVIDER:
+            return confirm_chariow(tx, source=source)
         return confirm_with_provider(tx, source=source)
-    except (monerails.MonerailsError, maishapay.MaishaPayError, reeserva.ReeservaError):
+    except (monerails.MonerailsError, maishapay.MaishaPayError, reeserva.ReeservaError, chariow.ChariowError):
         Transaction.objects.filter(pk=tx.pk).update(last_checked_at=timezone.now())
         tx.refresh_from_db()
         return tx
 
 
 LATE_CARD_DAYS = 3
-LATE_GATEWAYS = (maishapay.PROVIDER, reeserva.PROVIDER)
-LATE_OPEN_STATUSES = ["", "PENDING"]
+LATE_GATEWAYS = (maishapay.PROVIDER, reeserva.PROVIDER, chariow.PROVIDER)
+# Statuts encore ouverts chez le prestataire (une vente Chariow « abandonnée » peut encore être payée).
+LATE_OPEN_STATUSES = ["", "PENDING", chariow.STATUS_INITIATED, chariow.STATUS_AWAITING, chariow.STATUS_ABANDONED]
 
 
 def _late_candidate(tx):
