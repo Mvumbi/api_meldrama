@@ -395,13 +395,28 @@ def _chariow_problem(tx, sale):
     if sale.get("is_access_revoked") is True:
         return "Accès révoqué chez Chariow (remboursement ?)"
     money = sale.get("amount")
-    currency = chariow.amount_currency(money)
-    if currency and currency != tx.currency:
-        return f"Devise reçue {currency} au lieu de {tx.currency}"
-    received = _minor(chariow.amount_value(money), tx.currency)
-    if received is None or received < tx.amount:
-        return f"Montant reçu {received} inférieur au prix {tx.amount}"
+    currency = chariow.amount_currency(money) or tx.currency
+    expected = _chariow_expected(tx, currency)
+    if expected is None:
+        return f"Devise reçue {currency} non prise en charge (prix attendu en {tx.currency})"
+    received = _minor(chariow.amount_value(money), currency)
+    # Petite marge : taux de change et arrondis de la boutique Chariow peuvent différer des nôtres.
+    floor = expected * (100 - settings.CHARIOW_AMOUNT_TOLERANCE_PERCENT) / 100
+    if received is None or received < floor:
+        return f"Montant reçu {received} {currency} inférieur au prix {expected} {currency}"
     return ""
+
+
+def _chariow_expected(tx, currency):
+    """Prix de l'offre exprimé dans la devise de la vente Chariow (centimes pour le dollar), ou None."""
+    if currency == tx.currency:
+        return tx.amount
+    usd = tx.amount_usd if tx.amount_usd is not None else tx.plan.price_usd
+    if currency in CENT_CURRENCIES:
+        return maishapay.cents(usd)
+    if currency in ("CDF", "XAF", "XOF"):
+        return local_amount(usd, PricingSettings.load(), currency)
+    return None
 
 
 @db_transaction.atomic
@@ -416,8 +431,8 @@ def apply_chariow_sale(tx_id, sale, source="api"):
     tx.provider_status = provider_status or tx.provider_status
     payment = sale.get("payment") if isinstance(sale.get("payment"), dict) else {}
     if payment.get("gateway"):
-        method = str(payment.get("method") or "")[:20]
-        tx.provider_gateway = f"{chariow.PROVIDER}:{str(payment['gateway'])[:20]}" + (f":{method}" if method else "")
+        # Champ limité à 30 caractères (ex. « chariow:orqex »).
+        tx.provider_gateway = f"{chariow.PROVIDER}:{str(payment['gateway'])}"[:30]
     # Payé après notre délai (client lent, page restée ouverte) : il a payé, il doit avoir son accès.
     late_success = old_status == Transaction.STATUS_EXPIRED and new_status == Transaction.STATUS_COMPLETED
 
@@ -429,6 +444,12 @@ def apply_chariow_sale(tx_id, sale, source="api"):
         if late_success:
             log_event(tx, TransactionEvent.STATUS_CHANGED, "Paiement confirmé par Chariow après expiration", source=source)
         problem = _chariow_problem(tx, sale)
+        sale_currency = chariow.amount_currency(sale.get("amount"))
+        if not problem and sale_currency and sale_currency != tx.currency:
+            # Vente réglée dans la devise de la boutique Chariow : on enregistre le prix dans cette devise.
+            log_event(tx, TransactionEvent.STATUS_CHANGED, f"Devise de la vente : {tx.currency} → {sale_currency}", source=source)
+            tx.amount = _chariow_expected(tx, sale_currency)
+            tx.currency = sale_currency
         tx.amount_received = _minor(chariow.amount_value(sale.get("amount")), tx.currency)
         settlement = sale.get("settlement") if isinstance(sale.get("settlement"), dict) else {}
         fee = _minor(chariow.amount_value(settlement.get("service_fee")), tx.currency)

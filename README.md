@@ -152,3 +152,6 @@ apps/subscriptions/      offres, périodes d'abonnement, services (grant_subscri
 - Webhook : signature HMAC sur le corps brut, fenêtre de 5 min, taille limitée, dédoublonné, environnement vérifié.
 - Anti-abus : limites par compte et par IP, 3 paiements en attente max, 15 tentatives par jour, verrou anti double clic.
 - Derrière Nginx : `NUM_PROXIES=1` pour lire la vraie IP des clients.
+
+
+

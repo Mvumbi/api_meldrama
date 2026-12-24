@@ -212,10 +212,47 @@ class ChariowTests(APITestCase):
         tx.refresh_from_db()
         self.assertIn("Montant", tx.failure_reason)
 
+    def test_store_in_cdf_converts_price(self):
+        """Boutique Chariow en francs congolais (vente réelle) : prix comparé dans la devise de la vente."""
+        from apps.subscriptions.pricing import local_amount
+
+        self.start()
+        tx = Transaction.objects.get()
+        expected = local_amount(tx.amount_usd, None, "CDF")
+        data = sale(tx, currency="CDF", amount=expected)
+        data["data"]["payment"]["method"] = {"name": "Orange Money", "icon_url": "https://x/y.svg"}
+        data["data"]["payment"]["gateway"] = "orqex"
+        res, _ = self.confirm(tx, data)
+        self.assertEqual(res.json()["status"], "completed", res.content)
+        tx.refresh_from_db()
+        self.assertEqual((tx.currency, tx.amount, tx.amount_received), ("CDF", expected, expected))
+        self.assertEqual(tx.provider_gateway, "chariow:orqex")
+        self.assertTrue(has_active_subscription(self.user))
+
+    def test_small_rate_difference_tolerated_but_not_big(self):
+        from apps.subscriptions.pricing import local_amount
+
+        self.start()
+        tx = Transaction.objects.get()
+        expected = local_amount(tx.amount_usd, None, "CDF")
+        res, _ = self.confirm(tx, sale(tx, currency="CDF", amount=int(expected * 0.7)))
+        self.assertEqual(res.json()["status"], "failed")
+        self.assertFalse(has_active_subscription(self.user))
+
+    @override_settings(CHARIOW_CURRENCY="CDF")
+    def test_checkout_amount_in_store_currency(self):
+        from apps.subscriptions.pricing import local_amount
+
+        self.start()
+        tx = Transaction.objects.get()
+        self.assertEqual((tx.currency, tx.amount), ("CDF", local_amount(self.plan.price_usd, None, "CDF")))
+        res, _ = self.confirm(tx, sale(tx, currency="CDF", amount=int(tx.amount * 0.97)))
+        self.assertEqual(res.json()["status"], "completed")
+
     def test_wrong_currency_is_refused(self):
         self.start()
         tx = Transaction.objects.get()
-        res, _ = self.confirm(tx, sale(tx, currency="XAF", amount=999999))
+        res, _ = self.confirm(tx, sale(tx, currency="EUR", amount=999999))
         self.assertEqual(res.json()["status"], "failed")
 
     def test_abandoned_then_paid_late_still_grants(self):

@@ -303,6 +303,8 @@ CHARIOW_PRODUCTS = env("CHARIOW_PRODUCTS", default="")
 CHARIOW_CURRENCY = env("CHARIOW_CURRENCY", default="USD").strip().upper()
 CHARIOW_PAYMENT_CURRENCY = env("CHARIOW_PAYMENT_CURRENCY", default="").strip().upper()
 CHARIOW_TIMEOUT = env.int("CHARIOW_TIMEOUT", default=25)
+# Écart toléré entre le prix MelDrama et le montant de la vente Chariow (taux de change, arrondis), en %.
+CHARIOW_AMOUNT_TOLERANCE_PERCENT = min(20, max(0, env.int("CHARIOW_AMOUNT_TOLERANCE_PERCENT", default=5)))
 # Délai maximal d'un paiement en attente (minutes, 5 au minimum).
 PAYMENT_PENDING_MINUTES = max(5, env.int("PAYMENT_PENDING_MINUTES", default=60))
 PAYMENT_MAX_OPEN_PER_USER = env.int("PAYMENT_MAX_OPEN_PER_USER", default=3)
