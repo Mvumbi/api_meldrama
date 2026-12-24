@@ -39,5 +39,18 @@ class ChannelTests(BaseAdminTest):
         res = self.client.get("/api/admin/overview/")
         self.assertEqual(res.status_code, 200)
         keys = [c["key"] for c in res.data["kpis"]["channels"]]
+        self.assertEqual([t["label"] for t in res.data["kpis"]["provider_totals"]], ["Chariow", "MaishaPay"])
         self.assertEqual(keys, ["mobile_money", "card", "partner"])
         self.assertIn("USD", res.data["charts"]["revenue_by_currency"])
+
+    def test_chariow_counts_what_was_paid_and_totals(self):
+        t1 = self.tx("partner", "USD", 103, fees=10)
+        t1.amount_received, t1.net_amount = 99, 89
+        t1.save()
+        self.tx("partner", "USD", 103)
+        self.tx("card", "USD", 1200)
+        partner = [c for c in stats.revenue_channels(Transaction.objects.all()) if c["key"] == "partner"][0]
+        self.assertEqual((partner["count"], partner["currencies"][0]["amount"]), (2, 2.02))
+        totals = {t["key"]: t for t in stats.provider_totals()}
+        self.assertEqual((totals["partner"]["count"], totals["partner"]["amount"]), (2, 2.02))
+        self.assertEqual((totals["card"]["currency"], totals["card"]["amount"]), ("USD", 12.0))

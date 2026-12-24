@@ -450,11 +450,7 @@ def apply_chariow_sale(tx_id, sale, source="api"):
             log_event(tx, TransactionEvent.STATUS_CHANGED, f"Devise de la vente : {tx.currency} → {sale_currency}", source=source)
             tx.amount = _chariow_expected(tx, sale_currency)
             tx.currency = sale_currency
-        tx.amount_received = _minor(chariow.amount_value(sale.get("amount")), tx.currency)
-        settlement = sale.get("settlement") if isinstance(sale.get("settlement"), dict) else {}
-        fee = _minor(chariow.amount_value(settlement.get("service_fee")), tx.currency)
-        if fee is not None:
-            tx.fees = fee
+        _apply_chariow_money(tx, sale)
         if problem:
             tx.status = Transaction.STATUS_FAILED
             tx.failure_reason = problem[:255]
@@ -462,7 +458,7 @@ def apply_chariow_sale(tx_id, sale, source="api"):
             log_event(tx, event, problem, source=source)
             logger.error("Transaction Chariow %s refusée : %s", tx.public_id, problem)
         else:
-            if tx.amount_received is not None:
+            if tx.amount_received is not None and tx.net_amount is None:
                 tx.net_amount = max(0, tx.amount_received - (tx.fees or 0))
             tx.subscription = grant_subscription(tx.user, tx.plan, amount_paid=tx.amount)
             tx.status = Transaction.STATUS_COMPLETED
@@ -489,6 +485,50 @@ def apply_chariow_sale(tx_id, sale, source="api"):
     if tx.status != old_status:
         log_event(tx, TransactionEvent.STATUS_CHANGED, f"{old_status} → {tx.status}", source=source)
     return tx
+
+
+def _apply_chariow_money(tx, sale):
+    """Montants réels de la vente Chariow (dans la devise de la transaction) : payé par le client, frais
+    (paiement + service Chariow) et net reversé à MelDrama (« settlement »)."""
+    currency = tx.currency
+
+    def value(money):
+        if not isinstance(money, dict):
+            return None
+        if chariow.amount_currency(money) not in ("", currency):
+            return None
+        return _minor(chariow.amount_value(money), currency)
+
+    payment = sale.get("payment") if isinstance(sale.get("payment"), dict) else {}
+    settlement = sale.get("settlement") if isinstance(sale.get("settlement"), dict) else {}
+    received = value(sale.get("amount"))
+    net = value(settlement.get("amount"))
+    if received is not None:
+        tx.amount_received = received
+    if received is not None and net is not None:
+        tx.net_amount = max(0, net)
+        tx.fees = max(0, received - net)
+        return
+    fees = [f for f in (value(payment.get("fee")), value(settlement.get("service_fee"))) if f is not None]
+    if fees:
+        tx.fees = sum(fees)
+    if received is not None:
+        tx.net_amount = max(0, received - (tx.fees or 0))
+
+
+def sync_chariow_amounts(limit=500):
+    """Recharge depuis l'API Chariow les montants (payé, frais, net) des ventes Chariow réussies."""
+    updated = 0
+    qs = Transaction.objects.filter(gateway=chariow.PROVIDER, status=Transaction.STATUS_COMPLETED).exclude(reference="")
+    for tx in qs.order_by("-completed_at")[:limit]:
+        try:
+            sale = chariow.get_sale(tx.reference, transaction=tx)
+        except chariow.ChariowError:
+            continue
+        _apply_chariow_money(tx, sale)
+        tx.save(update_fields=["amount_received", "fees", "net_amount", "updated_at"])
+        updated += 1
+    return updated
 
 
 def confirm_chariow(tx, source="api"):

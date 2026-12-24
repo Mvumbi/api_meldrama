@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db.models import Count, DateField, F, Q, Sum
+from django.db.models import Case, Count, DateField, F, Q, Sum, When
 from django.db.models.functions import TruncDate, TruncMonth
 from django.utils import timezone
 
@@ -129,8 +129,8 @@ CHANNELS = [
      "currencies": ["XAF", "XOF", "CDF"]},
     {"key": "card", "label": "Carte bancaire", "provider": "MaishaPay", "method": Transaction.METHOD_CARD,
      "currencies": ["USD"]},
-    # Page Chariow (Mobile Money ou carte, au choix du client) : montant dans la devise de la boutique Chariow.
-    {"key": "partner", "label": "Paiement Chariow", "provider": "Chariow", "method": Transaction.METHOD_PARTNER,
+    # Mobile Money par la page Chariow : montant réellement payé, dans la devise de la boutique Chariow.
+    {"key": "partner", "label": "Mobile Money · Chariow", "provider": "Chariow", "method": Transaction.METHOD_PARTNER,
      "currencies": [settings.CHARIOW_CURRENCY or "USD"]},
 ]
 CHANNEL_CURRENCIES = sorted({c for ch in CHANNELS for c in ch["currencies"]})
@@ -144,12 +144,21 @@ def channel_filter(qs):
     return qs.filter(q)
 
 
+# Montant encaissé : prix de l'offre, sauf Chariow où l'on compte ce que le client a réellement payé
+# (prix de la boutique Chariow, promotions comprises).
+def _paid_expr():
+    return Case(
+        When(method=Transaction.METHOD_PARTNER, amount_received__isnull=False, then=F("amount_received")),
+        default=F("amount"),
+    )
+
+
 def revenue_channels(qs):
     """Montants encaissés par canal puis par devise (toutes les devises du canal, même à zéro)."""
     rows = {
         (r["method"], r["currency"]): r
         for r in channel_filter(qs).values("method", "currency").annotate(
-            amount=Sum("amount"), fees=Sum("fees"), net=Sum("net_amount"), count=Count("id"),
+            amount=Sum(_paid_expr()), fees=Sum("fees"), net=Sum("net_amount"), count=Count("id"),
         )
     }
     result = []
@@ -169,6 +178,26 @@ def revenue_channels(qs):
             "count": sum(c["count"] for c in currencies), "currencies": currencies,
         })
     return result
+
+
+def provider_totals():
+    """Totaux depuis le début, par prestataire : Chariow (devise de la boutique) et MaishaPay (dollars)."""
+    done = Transaction.objects.filter(status=Transaction.STATUS_COMPLETED)
+    totals = []
+    for key, label, method, currency in (
+        ("partner", "Chariow", Transaction.METHOD_PARTNER, settings.CHARIOW_CURRENCY or "USD"),
+        ("card", "MaishaPay", Transaction.METHOD_CARD, "USD"),
+    ):
+        r = done.filter(method=method, currency=currency).aggregate(
+            amount=Sum(_paid_expr()), fees=Sum("fees"), net=Sum("net_amount"), count=Count("id"),
+        )
+        amount, fees, net = r["amount"] or 0, r["fees"] or 0, r["net"] or 0
+        totals.append({
+            "key": key, "label": label, "currency": currency, "count": r["count"] or 0,
+            "amount": major_amount(amount, currency), "fees": major_amount(fees, currency),
+            "net": major_amount(net or max(0, amount - fees), currency),
+        })
+    return totals
 
 
 def confirmed_users():
@@ -223,15 +252,17 @@ def overview(period: Period) -> dict:
     for point in revenue_series:  # dollars enregistrés en centimes
         point["value"] = major_amount(point["value"], main_currency)
     # Une courbe par devise autorisée (le tableau de bord affiche la devise choisie).
+    # Une devise peut venir de deux canaux (CDF : Reeserva et Chariow) : leurs montants s'additionnent.
     revenue_by_cur = {}
-    for ch in CHANNELS:
-        for cur in ch["currencies"]:
-            pts = _series_from(
-                completed.filter(method=ch["method"], currency=cur).annotate(total=Sum("amount")), period,
-            )
-            for point in pts:
-                point["value"] = major_amount(point["value"], cur)
-            revenue_by_cur[cur] = pts
+    for cur in CHANNEL_CURRENCIES:
+        q = Q()
+        for ch in CHANNELS:
+            if cur in ch["currencies"]:
+                q |= Q(method=ch["method"])
+        pts = _series_from(completed.filter(q, currency=cur).annotate(total=Sum(_paid_expr())), period)
+        for point in pts:
+            point["value"] = major_amount(point["value"], cur)
+        revenue_by_cur[cur] = pts
     visitors_series = _series_from(
         Visit.objects.filter(day__gte=period.start, day__lte=period.end)
         .annotate(bucket=_visit_trunc(period)).values("bucket").annotate(total=Count("visitor", distinct=True)),
@@ -250,6 +281,8 @@ def overview(period: Period) -> dict:
             "revenue": revenue,
             "main_currency": main_currency,
             "channels": channels,
+            # Totaux depuis le début (toutes périodes) : Chariow et MaishaPay.
+            "provider_totals": provider_totals(),
             "success_rate": success_rate,
             "visitors": current["visitors"],
             "visitors_prev": previous["visitors"],

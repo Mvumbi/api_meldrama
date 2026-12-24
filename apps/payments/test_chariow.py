@@ -229,6 +229,20 @@ class ChariowTests(APITestCase):
         self.assertEqual(tx.provider_gateway, "chariow:orqex")
         self.assertTrue(has_active_subscription(self.user))
 
+    @override_settings(CHARIOW_CURRENCY="CDF")
+    def test_fees_and_net_from_settlement(self):
+        """Vente réelle : 2 400 payés, 192 de frais de paiement + 168 de service → 2 040 reversés."""
+        self.start()
+        tx = Transaction.objects.get()
+        data = sale(tx, currency="CDF", amount=2400)
+        data["data"]["payment"]["fee"] = {"value": 192, "currency": "CDF"}
+        data["data"]["settlement"] = {"amount": {"value": 2040, "currency": "CDF"},
+                                      "service_fee": {"value": 168, "currency": "CDF"}}
+        with override_settings(CHARIOW_AMOUNT_TOLERANCE_PERCENT=20):
+            self.confirm(tx, data)
+        tx.refresh_from_db()
+        self.assertEqual((tx.amount_received, tx.fees, tx.net_amount), (2400, 360, 2040))
+
     def test_small_rate_difference_tolerated_but_not_big(self):
         from apps.subscriptions.pricing import local_amount
 
