@@ -86,7 +86,10 @@ class CheckoutSerializer(serializers.Serializer):
         from .services import partner_checkout_enabled
 
         method = attrs.get("method")
-        if method == Transaction.METHOD_PARTNER or (not method and partner_checkout_enabled()):
+        direct_mobile_money = settings.DIRECT_MOBILE_MONEY_ENABLED and (
+            method == Transaction.METHOD_MOBILE_MONEY or (not method and not partner_checkout_enabled())
+        )
+        if method != Transaction.METHOD_CARD and not direct_mobile_money:
             # Page Chariow : seule l'offre est demandée (pays + numéro uniquement si le profil n'en a pas).
             if attrs.get("phone") and not attrs.get("country"):
                 raise serializers.ValidationError({"country": "Choisis le pays de ton numéro."})

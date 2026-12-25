@@ -1,8 +1,8 @@
 """Rapport PDF des transactions — format A4 portrait, présentation adaptée à un audit.
 
 Contenu : identification du document (numéro, période, filtres, auteur, empreinte SHA-256), synthèse,
-encaissements séparés par canal et par devise (Mobile Money / Reeserva : XAF, XOF, CDF ; carte / MaishaPay :
-USD), répartitions, détail ligne par ligne, puis bloc de visa. Pagination « Page x sur y ».
+encaissements séparés par canal et par devise (Mobile Money / Chariow : devise de la boutique Chariow ;
+carte / MaishaPay : USD), répartitions, détail ligne par ligne, puis bloc de visa. Pagination « Page x sur y ».
 
 Généré avec ReportLab ; polices standard (Helvetica) : aucun fichier de police n'est nécessaire.
 """
@@ -39,9 +39,8 @@ STATUS_COLORS = {
 
 # Canaux d'encaissement : chaque devise n'est comptée qu'avec son moyen de paiement.
 CHANNELS = [
-    ("Mobile Money", "Reeserva", Transaction.METHOD_MOBILE_MONEY, ("XAF", "XOF", "CDF")),
+    ("Mobile Money", "Chariow", Transaction.METHOD_PARTNER, (settings.CHARIOW_CURRENCY or "USD",)),
     ("Carte bancaire", "MaishaPay", Transaction.METHOD_CARD, ("USD",)),
-    ("Paiement Chariow", "Chariow", Transaction.METHOD_PARTNER, (settings.CHARIOW_CURRENCY or "USD",)),
 ]
 
 
@@ -270,11 +269,12 @@ def build_transactions_pdf(transactions, *, period_label: str, filters_label: st
     ct.setStyle(grid_style(extra))
     story.append(ct)
     story.append(Paragraph(
-        "Chaque devise est totalisée séparément, sans conversion. Mobile Money : franc CFA d’Afrique centrale (XAF), "
-        "franc CFA d’Afrique de l’Ouest (XOF), franc congolais (CDF). Carte bancaire : dollar américain (USD).", small))
+        "Chaque devise est totalisée séparément, sans conversion. Mobile Money (Chariow) : montant réellement payé, "
+        f"dans la devise de la boutique Chariow ({settings.CHARIOW_CURRENCY or 'USD'}). Carte bancaire (MaishaPay) : "
+        "dollar américain (USD).", small))
     if outside:
         story.append(Paragraph(
-            f"{_n(outside)} paiement(s) réussi(s) hors de ces canaux (anciens prestataires) figurent dans le détail "
+            f"{_n(outside)} paiement(s) réussi(s) hors de ces canaux (anciens prestataires, dont Reeserva) figurent dans le détail "
             "mais ne sont pas inclus dans les totaux ci-dessus.", small))
 
     # ------------------------------------------------------------ 3. Répartitions
@@ -359,7 +359,7 @@ def build_transactions_pdf(transactions, *, period_label: str, filters_label: st
     ]))
     story.append(KeepTogether([
         Paragraph("Visa", h2),
-        Paragraph("Les montants proviennent des confirmations des prestataires de paiement (Reeserva, MaishaPay). "
+        Paragraph("Les montants proviennent des confirmations des prestataires de paiement (Chariow, MaishaPay). "
                   "L’empreinte SHA-256 en pied de page permet de vérifier que la liste des transactions n’a pas été modifiée.",
                   small),
         Spacer(1, 6),

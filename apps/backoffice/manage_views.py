@@ -316,27 +316,40 @@ def _subscription(s, now):
     }
 
 
+def subscriptions_queryset(params, now=None):
+    """Abonnements avec les filtres de la page Abonnements (partagée avec l'export PDF)."""
+    now = now or timezone.now()
+    qs = Subscription.objects.select_related("user", "plan").order_by("-start_at")
+    state = params.get("state")
+    if state == "active":
+        qs = qs.filter(start_at__lte=now, end_at__gt=now)
+    elif state == "ended":
+        qs = qs.filter(end_at__lte=now)
+    source = params.get("source")
+    if source in dict(Subscription.SOURCE_CHOICES):
+        qs = qs.filter(source=source)
+    search = (params.get("search") or "").strip()[:100]
+    if search:
+        qs = qs.filter(Q(user__email__icontains=search) | Q(user__full_name__icontains=search))
+    user_id = _int(params.get("user"))
+    if user_id:
+        qs = qs.filter(user_id=user_id)
+    if params.get("started_days"):
+        # Début de la période d'abonnement : aujourd'hui, 7, 30, 90 jours ou 12 mois.
+        from .stats import parse_period
+
+        started = parse_period({"days": params.get("started_days")})
+        qs = qs.filter(start_at__gte=started.start_dt, start_at__lt=started.end_dt)
+    return qs
+
+
 class SubscriptionListView(AdminAPIView):
     required_permission = {"GET": "users.view", "POST": "subscriptions.manage"}
     sensitive_methods = ("POST",)
 
     def get(self, request):
         now = timezone.now()
-        qs = Subscription.objects.select_related("user", "plan").order_by("-start_at")
-        state = request.query_params.get("state")
-        if state == "active":
-            qs = qs.filter(start_at__lte=now, end_at__gt=now)
-        elif state == "ended":
-            qs = qs.filter(end_at__lte=now)
-        source = request.query_params.get("source")
-        if source in dict(Subscription.SOURCE_CHOICES):
-            qs = qs.filter(source=source)
-        search = (request.query_params.get("search") or "").strip()[:100]
-        if search:
-            qs = qs.filter(Q(user__email__icontains=search) | Q(user__full_name__icontains=search))
-        user_id = _int(request.query_params.get("user"))
-        if user_id:
-            qs = qs.filter(user_id=user_id)
+        qs = subscriptions_queryset(request.query_params, now)
         response = self.paginate(request, qs, lambda s: _subscription(s, now))
         response.data["plans"] = [{"code": p.code, "name": p.name, "duration_days": p.duration_days}
                                   for p in Plan.objects.order_by("order", "duration_days")]

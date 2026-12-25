@@ -366,47 +366,59 @@ class UserListView(AdminAPIView):
         return Response(_user_row(u), status=201)
 
     def get(self, request):
-        now = timezone.now()
-        qs = User.objects.annotate(
-            is_subscribed=Exists(Subscription.objects.active(now).filter(user=OuterRef("pk"))),
-            purchases=Count("transactions", filter=Q(transactions__status=Transaction.STATUS_COMPLETED), distinct=True),
-            last_country=_latest_visit("country_code"),
-            last_city=_latest_visit("city"),
-            last_device=_latest_visit("device_type"),
-            last_visit=Subquery(Visit.objects.filter(user=OuterRef("pk")).order_by("-last_seen").values("last_seen")[:1]),
-            via_google=_via_google(),
-        ).select_related("staff_profile__role")
-        search = (request.query_params.get("search") or "").strip()[:100]
-        if search:
-            qs = qs.filter(Q(email__icontains=search) | Q(full_name__icontains=search) | Q(phone__icontains=search))
-        flt = request.query_params.get("filter")
-        if flt == "subscribed":
-            qs = qs.filter(is_subscribed=True)
-        elif flt == "inactive":
-            qs = qs.filter(is_active=False)
-        elif flt == "staff":
-            qs = qs.filter(Q(staff_profile__isnull=False) | Q(is_superuser=True))
-        elif flt == "buyers":
-            qs = qs.filter(purchases__gt=0)
-        elif flt == "never_bought":
-            qs = qs.filter(purchases=0)
-        elif flt == "unverified":
-            qs = qs.filter(email_verified_at__isnull=True)
-        elif flt == "locked":
-            qs = qs.filter(Q(locked_at__isnull=False) | Q(login_locked_until__gt=now))
-        elif flt == "google":
-            qs = qs.filter(via_google=True)
-        country = (request.query_params.get("country") or "").upper()
-        if len(country) == 2 and country.isalpha():
-            qs = qs.filter(last_country=country)
-        if request.query_params.get("joined_days") or request.query_params.get("joined_start"):
-            joined = stats.parse_period({"days": request.query_params.get("joined_days"),
-                                         "start": request.query_params.get("joined_start"),
-                                         "end": request.query_params.get("joined_end")})
-            qs = qs.filter(date_joined__gte=joined.start_dt, date_joined__lt=joined.end_dt)
-        ordering = {"recent": "-date_joined", "oldest": "date_joined", "login": "-last_login",
-                    "purchases": "-purchases"}.get(request.query_params.get("ordering"), "-date_joined")
-        return self.paginate(request, qs.order_by(ordering, "-pk"), _user_row)
+        return self.paginate(request, users_queryset(request.query_params), _user_row)
+
+
+USER_FILTER_LABELS = {
+    "subscribed": "abonnés", "inactive": "comptes désactivés", "staff": "équipe", "buyers": "acheteurs",
+    "never_bought": "jamais acheté", "unverified": "email non confirmé", "locked": "comptes bloqués",
+    "google": "inscrits avec Google",
+}
+
+
+def users_queryset(params):
+    """Liste des utilisateurs avec les filtres de la page Utilisateurs (partagée avec l'export PDF)."""
+    now = timezone.now()
+    qs = User.objects.annotate(
+        is_subscribed=Exists(Subscription.objects.active(now).filter(user=OuterRef("pk"))),
+        purchases=Count("transactions", filter=Q(transactions__status=Transaction.STATUS_COMPLETED), distinct=True),
+        last_country=_latest_visit("country_code"),
+        last_city=_latest_visit("city"),
+        last_device=_latest_visit("device_type"),
+        last_visit=Subquery(Visit.objects.filter(user=OuterRef("pk")).order_by("-last_seen").values("last_seen")[:1]),
+        via_google=_via_google(),
+    ).select_related("staff_profile__role")
+    search = (params.get("search") or "").strip()[:100]
+    if search:
+        qs = qs.filter(Q(email__icontains=search) | Q(full_name__icontains=search) | Q(phone__icontains=search))
+    flt = params.get("filter")
+    if flt == "subscribed":
+        qs = qs.filter(is_subscribed=True)
+    elif flt == "inactive":
+        qs = qs.filter(is_active=False)
+    elif flt == "staff":
+        qs = qs.filter(Q(staff_profile__isnull=False) | Q(is_superuser=True))
+    elif flt == "buyers":
+        qs = qs.filter(purchases__gt=0)
+    elif flt == "never_bought":
+        qs = qs.filter(purchases=0)
+    elif flt == "unverified":
+        qs = qs.filter(email_verified_at__isnull=True)
+    elif flt == "locked":
+        qs = qs.filter(Q(locked_at__isnull=False) | Q(login_locked_until__gt=now))
+    elif flt == "google":
+        qs = qs.filter(via_google=True)
+    country = (params.get("country") or "").upper()
+    if len(country) == 2 and country.isalpha():
+        qs = qs.filter(last_country=country)
+    if params.get("joined_days") or params.get("joined_start"):
+        joined = stats.parse_period({"days": params.get("joined_days"),
+                                     "start": params.get("joined_start"),
+                                     "end": params.get("joined_end")})
+        qs = qs.filter(date_joined__gte=joined.start_dt, date_joined__lt=joined.end_dt)
+    ordering = {"recent": "-date_joined", "oldest": "date_joined", "login": "-last_login",
+                "purchases": "-purchases"}.get(params.get("ordering"), "-date_joined")
+    return qs.order_by(ordering, "-pk")
 
 
 USER_EDITABLE = ("email", "full_name", "phone", "email_verified", "is_active", "password")

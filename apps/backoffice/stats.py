@@ -124,14 +124,13 @@ def revenue_by_currency(qs):
 # Encaissements séparés par canal : chaque devise n'est comptée qu'avec son moyen de paiement.
 #  - Mobile Money (Reeserva) : francs CFA (XAF, XOF) et franc congolais (CDF) ;
 #  - Carte bancaire (MaishaPay) : dollars (USD).
+# Prestataires actuels : Mobile Money par la page Chariow (montant réellement payé, devise de la boutique
+# Chariow) et carte bancaire MaishaPay (dollars). L'ancien Mobile Money direct (Reeserva) n'est plus compté.
 CHANNELS = [
-    {"key": "mobile_money", "label": "Mobile Money", "provider": "Reeserva", "method": Transaction.METHOD_MOBILE_MONEY,
-     "currencies": ["XAF", "XOF", "CDF"]},
+    {"key": "partner", "label": "Mobile Money", "provider": "Chariow", "method": Transaction.METHOD_PARTNER,
+     "currencies": [settings.CHARIOW_CURRENCY or "USD"]},
     {"key": "card", "label": "Carte bancaire", "provider": "MaishaPay", "method": Transaction.METHOD_CARD,
      "currencies": ["USD"]},
-    # Mobile Money par la page Chariow : montant réellement payé, dans la devise de la boutique Chariow.
-    {"key": "partner", "label": "Mobile Money · Chariow", "provider": "Chariow", "method": Transaction.METHOD_PARTNER,
-     "currencies": [settings.CHARIOW_CURRENCY or "USD"]},
 ]
 CHANNEL_CURRENCIES = sorted({c for ch in CHANNELS for c in ch["currencies"]})
 

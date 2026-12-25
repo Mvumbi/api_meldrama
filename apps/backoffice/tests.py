@@ -197,8 +197,8 @@ class StatsAndReportsTests(BaseAdminTest):
         now = timezone.now()
         for status_, amount in [("completed", 1500), ("completed", 500), ("failed", 1500)]:
             Transaction.objects.create(
-                user=self.viewer, plan=self.plan, series=self.series, method="mobile_money", amount=amount,
-                currency="XAF", status=status_, completed_at=now if status_ == "completed" else None,
+                user=self.viewer, plan=self.plan, series=self.series, method="partner", amount=amount,
+                currency="USD", status=status_, completed_at=now if status_ == "completed" else None,
             )
         Transaction.objects.filter(amount=1500, status="completed").update(phone="=HYPERLINK(1)")
 
@@ -214,10 +214,10 @@ class StatsAndReportsTests(BaseAdminTest):
         data = self.client.get("/api/admin/overview/?days=7").json()
         k = data["kpis"]
         self.assertEqual(k["sales"], 2)
-        self.assertEqual(k["revenue"][0]["amount"], 2000)
+        self.assertEqual(k["revenue"][0]["amount"], 20.0)  # 2 000 centimes de dollar
         self.assertEqual(k["series_published"], 1)
         self.assertEqual(data["top_series"][0]["title"], "Le secret")
-        self.assertEqual(data["revenue_by_series"][0]["amount"], 2000)
+        self.assertEqual(data["revenue_by_series"][0]["amount"], 20.0)
         self.assertEqual(len(data["charts"]["sales"]), 7)
         self.assertAlmostEqual(k["success_rate"], 66.7)
         self.assertEqual(k["visitors"], 2)
@@ -226,7 +226,7 @@ class StatsAndReportsTests(BaseAdminTest):
         self.login(self.superuser)
         rows = self.client.get("/api/admin/series/").json()["results"]
         self.assertEqual(rows[0]["views_period"], 1)
-        self.assertEqual(rows[0]["revenue_period"][0]["amount"], 2000)
+        self.assertEqual(rows[0]["revenue_period"][0]["amount"], 20.0)
         r = self.client.patch(f"/api/admin/series/{self.series.pk}/", {"is_published": False}, format="json")
         self.assertEqual(r.status_code, 200)
         self.series.refresh_from_db()
@@ -236,7 +236,7 @@ class StatsAndReportsTests(BaseAdminTest):
         self.login(self.superuser)
         data = self.client.get("/api/admin/transactions/?status=completed").json()
         self.assertEqual(data["count"], 2)
-        self.assertEqual(data["summary"]["revenue"][0]["amount"], 2000)
+        self.assertEqual(data["summary"]["revenue"][0]["amount"], 20.0)
         data = self.client.get("/api/admin/transactions/?search=user@test").json()
         self.assertEqual(data["count"], 3)
 

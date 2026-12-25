@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import content_views, manage_views, pricing_views, views
+from . import content_views, export_views, manage_views, pricing_views, views
 
 app_name = "backoffice"
 
@@ -21,6 +21,7 @@ urlpatterns = [
     path("countries/<int:pk>/", manage_views.CountryItemView.as_view(), name="country-detail"),
     path("operators/<int:pk>/", manage_views.OperatorItemView.as_view(), name="operator-detail"),
     path("subscriptions/", manage_views.SubscriptionListView.as_view(), name="subscriptions"),
+    path("subscriptions/export.pdf", export_views.SubscriptionExportPDFView.as_view(), name="subscriptions-pdf"),
     path("subscriptions/<int:pk>/", manage_views.SubscriptionItemView.as_view(), name="subscription-detail"),
     path("logs/webhooks/", manage_views.WebhookLogView.as_view(), name="logs-webhooks"),
     path("logs/provider-calls/", manage_views.ProviderCallLogView.as_view(), name="logs-calls"),
@@ -30,11 +31,13 @@ urlpatterns = [
     path("episodes/<int:pk>/refresh/", content_views.EpisodeRefreshView.as_view(), name="episode-refresh"),
     path("video/config/", content_views.VideoConfigView.as_view(), name="video-config"),
     path("pricing/", pricing_views.PricingView.as_view(), name="pricing"),
+    path("pricing/export.pdf", export_views.PricingExportPDFView.as_view(), name="pricing-pdf"),
     path("pricing/plans/<slug:code>/", pricing_views.PlanPriceView.as_view(), name="pricing-plan"),
     path("transactions/", views.TransactionListView.as_view(), name="transactions"),
     path("transactions/export.pdf", views.TransactionExportPDFView.as_view(), name="transactions-pdf"),
     path("transactions/export.csv", views.TransactionExportCSVView.as_view(), name="transactions-csv"),
     path("users/", views.UserListView.as_view(), name="users"),
+    path("users/export.pdf", export_views.UserExportPDFView.as_view(), name="users-pdf"),
     path("users/<int:pk>/", views.UserDetailView.as_view(), name="user-detail"),
     path("users/purge-unverified/", views.UnverifiedPurgeView.as_view(), name="users-purge-unverified"),
     path("roles/", views.RoleListView.as_view(), name="roles"),

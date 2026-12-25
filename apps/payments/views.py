@@ -49,7 +49,7 @@ from .services import (
 )
 
 logger = logging.getLogger("apps.payments")
-COUNTRIES_CACHE_KEY = "payments:countries:v7"
+COUNTRIES_CACHE_KEY = "payments:countries:v8"
 
 
 def _payload(tx, user):
@@ -86,13 +86,16 @@ class CountriesView(APIView):
                 "provider": provider,
                 # Débit dans la devise de chaque pays (XAF, XOF ou CDF).
                 "mobile_money_currency": None,
-                # Reeserva : opérateur et numéro saisis dans l'app, validation sur le téléphone (push USSD).
-                "mobile_money_flow": "ussd" if provider == reeserva.PROVIDER else "redirect",
+                # Mobile Money : page Chariow ; l'ancien parcours direct (Reeserva) seulement s'il est réactivé.
+                "mobile_money_flow": (
+                    ("ussd" if provider == reeserva.PROVIDER else "redirect")
+                    if settings.DIRECT_MOBILE_MONEY_ENABLED else "partner"
+                ),
                 # Carte bancaire : tous les pays, page sécurisée MaishaPay (CyberSource).
                 **_card_options(),
                 # "partner" : un clic sur l'offre suffit, le client paie sur la page sécurisée Chariow
                 # (Mobile Money ou carte) puis revient sur MelDrama. Sinon : parcours Mobile Money / carte ci-dessus.
-                "checkout_flow": "partner" if partner_checkout_enabled() else "direct",
+                "checkout_flow": "partner" if partner_checkout_enabled() or not settings.DIRECT_MOBILE_MONEY_ENABLED else "direct",
                 "partner_name": "Chariow" if partner_checkout_enabled() else None,
             }
             cache.set(COUNTRIES_CACHE_KEY, data, 600)

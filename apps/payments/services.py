@@ -120,10 +120,13 @@ def create_checkout(*, user, plan, country_code="", series=None, client_referenc
     """Crée la transaction et lance le paiement chez le prestataire.
 
     - Carte : page sécurisée MaishaPay (type de carte et titulaire demandés dans l'app).
-    - Mobile Money Reeserva : opérateur et numéro choisis dans l'app, validation sur le téléphone.
-    - Mobile Money Monerails : page sécurisée où le client choisit son opérateur.
+    - Mobile Money : page sécurisée Chariow (l'ancien parcours direct Reeserva / Monerails est désactivé,
+      sauf si DIRECT_MOBILE_MONEY_ENABLED est activé).
     """
-    if method == Transaction.METHOD_PARTNER or (not method and partner_checkout_enabled()):
+    direct_mobile_money = settings.DIRECT_MOBILE_MONEY_ENABLED and (
+        method == Transaction.METHOD_MOBILE_MONEY or (not method and not partner_checkout_enabled())
+    )
+    if method != Transaction.METHOD_CARD and not direct_mobile_money:
         return _with_checkout_guards(
             user, client_reference,
             lambda: _create_chariow_checkout(

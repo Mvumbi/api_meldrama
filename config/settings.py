@@ -294,6 +294,9 @@ MAISHAPAY_CALLBACK_URL = env("MAISHAPAY_CALLBACK_URL", default="")
 # Dès que la clé, le secret de la Pulse et les produits sont renseignés, le site et l'app utilisent ce
 # parcours : clic sur l'offre → redirection vers Chariow → retour sur MelDrama → accès vérifié côté serveur.
 CHARIOW_ENABLED = env.bool("CHARIOW_ENABLED", default=True)
+# Ancien Mobile Money direct (Reeserva / Monerails : opérateur et numéro saisis dans MelDrama). Désactivé :
+# le Mobile Money passe uniquement par la page Chariow, la carte par MaishaPay. L'historique reste consultable.
+DIRECT_MOBILE_MONEY_ENABLED = env.bool("DIRECT_MOBILE_MONEY_ENABLED", default=False)
 CHARIOW_BASE_URL = env("CHARIOW_BASE_URL", default="https://api.chariow.com/v1")
 CHARIOW_API_KEY = env("CHARIOW_API_KEY", default="")  # sk_live_… (droits checkout.write et sales.read)
 CHARIOW_PULSE_SECRET = env("CHARIOW_PULSE_SECRET", default="")  # whsec_… (Automation → Pulses → Signing secret)

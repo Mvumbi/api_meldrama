@@ -23,6 +23,8 @@ from .models import ProviderCall, Transaction, TransactionEvent, WebhookEvent
 
 SECRET = "whsec_test_secret"
 KEYS = dict(
+    # Ancien Mobile Money direct (Reeserva / Monerails), toujours testé tant que le code existe.
+    DIRECT_MOBILE_MONEY_ENABLED=True,
     MOBILE_MONEY_PROVIDER="monerails",
     MONERAILS_API_KEY="mr_test_abc123",
     MONERAILS_WEBHOOK_SECRET=SECRET,
