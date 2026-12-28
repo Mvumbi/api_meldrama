@@ -6,8 +6,9 @@ Les robots qui « scannent » un serveur cherchent toujours les mêmes adresses 
 - Ces adresses reçoivent une réponse 404 vide, sans rien révéler (ni version, ni technologie).
 - Chaque essai compte comme une « faute » pour l'adresse IP ; au-delà de SHIELD_MAX_STRIKES fautes en
   SHIELD_WINDOW_SECONDS, l'IP est bloquée SHIELD_BAN_SECONDS sur toute l'API (403 vide).
-- Les adresses locales ou privées (Nginx, serveur Nuxt) ne sont jamais bloquées, pour ne pas couper
-  tout le monde si l'IP réelle n'est pas transmise (vérifier NUM_PROXIES derrière Nginx).
+- Les connexions réellement locales (Nginx, serveur Nuxt) ne sont jamais bloquées, pour ne pas couper
+  tout le monde si l'IP réelle n'est pas transmise (vérifier NUM_PROXIES derrière Nginx). Une adresse
+  privée simplement annoncée dans un en-tête ne protège pas (sinon un attaquant se déclarerait « 127.0.0.1 »).
 
 Injections (SQL, scripts, Log4Shell…) dans l'adresse ou les paramètres : refusées (400 vide) et comptées
 comme des fautes. C'est une barrière de plus : toutes les requêtes en base passent déjà par l'ORM de
@@ -83,18 +84,24 @@ def _strike(ip: str):
         logger.warning("Bouclier : IP %s bloquée après %s essais suspects", ip, strikes)
 
 
-def _ip(request) -> str:
+def _ip(request) -> tuple[str, bool]:
+    """(IP du client, lue dans un en-tête ?). X-Forwarded-For n'est lu que derrière un proxy déclaré."""
     proxies = settings.REST_FRAMEWORK.get("NUM_PROXIES")
     forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
     if proxies and forwarded:
         parts = [p.strip() for p in forwarded.split(",") if p.strip()]
         if parts:
-            return parts[-min(proxies, len(parts))]
-    return request.META.get("REMOTE_ADDR", "") or ""
+            return parts[-min(proxies, len(parts))], True
+    return request.META.get("REMOTE_ADDR", "") or "", False
 
 
-def _protected(ip: str) -> bool:
-    """IP locale ou privée : jamais bloquée (proxy, serveur Nuxt, réseau interne)."""
+def _protected(ip: str, from_header: bool = False) -> bool:
+    """Connexion réellement locale (Nginx, serveur Nuxt, réseau interne) : jamais bloquée.
+
+    Une adresse locale ou privée ANNONCÉE dans un en-tête (X-Forwarded-For) n'est pas protégée : un
+    attaquant qui se déclare « 127.0.0.1 » pour ne jamais être banni est traité comme n'importe qui."""
+    if from_header:
+        return False
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
@@ -123,8 +130,8 @@ class ScannerShieldMiddleware:
     def __call__(self, request):
         if not settings.SHIELD_ENABLED:
             return self.get_response(request)
-        ip = _ip(request)
-        protected = _protected(ip)
+        ip, from_header = _ip(request)
+        protected = _protected(ip, from_header)
         if not protected and cache.get(_key("ban", ip)):
             return empty(403)
 

@@ -160,6 +160,17 @@ class CardPaymentTests(APITestCase):
         res, _ = self.start()
         self.assertEqual(res.status_code, 503)
 
+    @override_settings(PAYMENT_REQUIRE_LIVE=True)
+    def test_sandbox_payment_never_grants_access_in_production(self):
+        """MaishaPay en mode bac à sable (0) sur un serveur de production : « SUCCESS » n'ouvre pas le Premium."""
+        self.start()
+        tx = Transaction.objects.get()
+        self.callback(tx, lookup(tx))
+        tx.refresh_from_db()
+        self.assertEqual(tx.status, "failed")
+        self.assertIn("mode test", tx.failure_reason)
+        self.assertFalse(has_active_subscription(self.user))
+
 
     def test_late_success_after_expiry_grants_access(self):
         from datetime import timedelta

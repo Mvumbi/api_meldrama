@@ -29,7 +29,7 @@ class PricingSettings(models.Model):
         help_text="Même valeur pour XAF et XOF. Exemple : 610.",
     )
     rounding_step = models.PositiveSmallIntegerField("arrondi des prix en F CFA", choices=STEP_CHOICES, default=50)
-    # RD Congo : débit en francs congolais (Monerails n'accepte pas encore l'USD en RDC).
+    # RD Congo : prix en francs congolais (boutique Chariow en CDF).
     CDF_STEP_CHOICES = [(10, "10 FC"), (50, "50 FC"), (100, "100 FC"), (500, "500 FC")]
     cdf_rate = models.DecimalField(
         "taux : 1 $ = … FC (RD Congo)", max_digits=10, decimal_places=2, default=Decimal("2300"),

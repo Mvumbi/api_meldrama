@@ -182,7 +182,7 @@ class TransactionAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
             ])
         return response
 
-    @admin.action(description="Revérifier auprès de Monerails")
+    @admin.action(description="Revérifier auprès du prestataire (Chariow, MaishaPay)")
     def recheck(self, request, queryset):
         done = 0
         for tx in queryset.filter(status__in=Transaction.OPEN_STATUSES)[:50]:

@@ -122,10 +122,9 @@ def revenue_by_currency(qs):
 
 
 # Encaissements séparés par canal : chaque devise n'est comptée qu'avec son moyen de paiement.
-#  - Mobile Money (Reeserva) : francs CFA (XAF, XOF) et franc congolais (CDF) ;
+#  - Mobile Money par la page Chariow : montant réellement payé, dans la devise de la boutique Chariow ;
 #  - Carte bancaire (MaishaPay) : dollars (USD).
-# Prestataires actuels : Mobile Money par la page Chariow (montant réellement payé, devise de la boutique
-# Chariow) et carte bancaire MaishaPay (dollars). L'ancien Mobile Money direct (Reeserva) n'est plus compté.
+# Les paiements des anciens prestataires retirés (Mobile Money direct) restent dans l'historique, hors totaux.
 CHANNELS = [
     {"key": "partner", "label": "Mobile Money", "provider": "Chariow", "method": Transaction.METHOD_PARTNER,
      "currencies": [settings.CHARIOW_CURRENCY or "USD"]},
@@ -251,7 +250,7 @@ def overview(period: Period) -> dict:
     for point in revenue_series:  # dollars enregistrés en centimes
         point["value"] = major_amount(point["value"], main_currency)
     # Une courbe par devise autorisée (le tableau de bord affiche la devise choisie).
-    # Une devise peut venir de deux canaux (CDF : Reeserva et Chariow) : leurs montants s'additionnent.
+    # Une devise peut venir de plusieurs canaux : leurs montants s'additionnent.
     revenue_by_cur = {}
     for cur in CHANNEL_CURRENCIES:
         q = Q()

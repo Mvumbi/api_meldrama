@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 
@@ -14,8 +15,8 @@ from rest_framework.views import APIView
 
 from apps.subscriptions.services import subscription_status
 
-from . import chariow, maishapay, monerails, reeserva
-from .models import Transaction, TransactionEvent, WebhookEvent
+from . import chariow, maishapay
+from .models import Country, Transaction, TransactionEvent, WebhookEvent
 from .security import (
     CheckoutBurstThrottle,
     CheckoutHourlyThrottle,
@@ -28,28 +29,20 @@ from .security import (
 from .serializers import CheckoutSerializer, CountrySerializer, transaction_payload
 from .services import (
     PaymentError,
-    confirm_card_with_provider,
-    create_checkout,
-    expire_unvalidated_push,
-    retry_push,
     card_configured,
     card_provider_name,
     chariow_find_transaction,
+    confirm_card_with_provider,
+    create_checkout,
     log_event,
     partner_checkout_enabled,
     process_chariow_webhook,
-    mobile_money_provider_name,
-    find_transaction,
-    payable_countries,
-    process_reeserva_webhook,
-    process_webhook,
-    reeserva_find_transaction,
     refresh_from_provider,
     run_in_background,
 )
 
 logger = logging.getLogger("apps.payments")
-COUNTRIES_CACHE_KEY = "payments:countries:v8"
+COUNTRIES_CACHE_KEY = "payments:countries:v9"
 
 
 def _payload(tx, user):
@@ -70,7 +63,7 @@ def _card_options():
 
 
 class CountriesView(APIView):
-    """Pays et opérateurs proposés au paiement (mis en cache, public)."""
+    """Pays proposés au paiement (indicatif du numéro pour Chariow) et moyens de paiement (mis en cache, public)."""
 
     permission_classes = [permissions.AllowAny]
     throttle_classes = [CountriesThrottle]
@@ -78,25 +71,19 @@ class CountriesView(APIView):
     def get(self, request):
         data = cache.get(COUNTRIES_CACHE_KEY)
         if data is None:
-            # Pays où le Mobile Money est ouvert chez le prestataire choisi (Reeserva ou Monerails).
-            countries = payable_countries().prefetch_related("operators")
-            provider = mobile_money_provider_name()
+            countries = Country.objects.filter(is_active=True).order_by("order", "name")
+            partner = partner_checkout_enabled()
             data = {
                 "countries": CountrySerializer(countries, many=True, context={"request": request}).data,
-                "provider": provider,
-                # Débit dans la devise de chaque pays (XAF, XOF ou CDF).
+                # Mobile Money : uniquement par la page sécurisée Chariow.
+                "provider": chariow.PROVIDER if partner else None,
                 "mobile_money_currency": None,
-                # Mobile Money : page Chariow ; l'ancien parcours direct (Reeserva) seulement s'il est réactivé.
-                "mobile_money_flow": (
-                    ("ussd" if provider == reeserva.PROVIDER else "redirect")
-                    if settings.DIRECT_MOBILE_MONEY_ENABLED else "partner"
-                ),
+                "mobile_money_flow": "partner",
                 # Carte bancaire : tous les pays, page sécurisée MaishaPay (CyberSource).
                 **_card_options(),
-                # "partner" : un clic sur l'offre suffit, le client paie sur la page sécurisée Chariow
-                # (Mobile Money ou carte) puis revient sur MelDrama. Sinon : parcours Mobile Money / carte ci-dessus.
-                "checkout_flow": "partner" if partner_checkout_enabled() or not settings.DIRECT_MOBILE_MONEY_ENABLED else "direct",
-                "partner_name": "Chariow" if partner_checkout_enabled() else None,
+                # Un clic sur l'offre suffit : le client paie sur la page Chariow puis revient sur MelDrama.
+                "checkout_flow": "partner",
+                "partner_name": "Chariow" if partner else None,
             }
             cache.set(COUNTRIES_CACHE_KEY, data, 600)
         return Response(data)
@@ -121,7 +108,6 @@ class CheckoutView(APIView):
                 method=data.get("method", ""),
                 card_provider=data.get("card_provider", ""),
                 card_holder=(data.get("card_first_name", ""), data.get("card_last_name", "")),
-                operator=data.get("operator", ""),
                 phone=data.get("phone", ""),
                 ip=client_ip(request),
                 user_agent=request.headers.get("User-Agent", ""),
@@ -138,121 +124,23 @@ class TransactionStatusView(APIView):
 
     def get(self, request, public_id):
         tx = get_object_or_404(Transaction.objects.select_related("plan"), public_id=public_id, user=request.user)
-        # Mobile Money : vérification plus fréquente pour confirmer l'accès dès la validation sur le téléphone.
-        tx = refresh_from_provider(tx, min_interval_seconds=2 if tx.gateway == "reeserva" else 4)
-        # Délai de validation dépassé sans confirmation : échec (une validation tardive reste prise en compte).
-        tx = expire_unvalidated_push(tx)
+        tx = refresh_from_provider(tx, min_interval_seconds=4)
         return Response(_payload(tx, request.user))
 
 
-class TransactionCancelView(APIView):
-    """Le client abandonne une demande Mobile Money en attente (bouton « Annuler »)."""
-
-    throttle_classes = [PaymentStatusThrottle]
-
-    def post(self, request, public_id):
-        tx = get_object_or_404(Transaction.objects.select_related("plan"), public_id=public_id, user=request.user)
-        # Dernière vérification : si le paiement vient d'être validé, on ne l'annule surtout pas.
-        tx = refresh_from_provider(tx, min_interval_seconds=0)
-        tx = expire_unvalidated_push(tx, cancelled=True)
-        return Response(_payload(tx, request.user))
-
-
-class TransactionRetryView(APIView):
-    """« Renvoyer la demande » : nouvelle demande Mobile Money avec les mêmes offre, opérateur et numéro."""
-
-    throttle_classes = [CheckoutBurstThrottle, CheckoutHourlyThrottle, CheckoutIPThrottle]
-
-    def post(self, request, public_id):
-        tx = get_object_or_404(
-            Transaction.objects.select_related("plan", "operator", "series", "user"), public_id=public_id, user=request.user,
-        )
-        try:
-            new_tx = retry_push(tx, ip=client_ip(request), user_agent=request.headers.get("User-Agent", ""))
-        except PaymentError as exc:
-            return Response({"detail": str(exc), "code": exc.code}, status=exc.status)
-        return Response(_payload(new_tx, request.user), status=status.HTTP_201_CREATED)
-
-
-SAFE_HEADERS = ("Monerail-Event-Id", "Monerail-Event-Type", "Monerail-Delivery-Attempt", "User-Agent", "Content-Type")
-HANDLED_EVENTS = ("checkout.session.", "collection.")
-
-
-@method_decorator(csrf_exempt, name="dispatch")
-class MonerailsWebhookView(APIView):
-    """Notifications Monerails : tout est enregistré, seules les signatures valides sont traitées.
-
-    Monerails attend une réponse 2xx en moins de 10 s : le traitement (revérification auprès de l'API)
-    se fait juste après la réponse. Un même événement peut arriver plusieurs fois : il n'est traité qu'une fois.
-    """
-
-    permission_classes = [permissions.AllowAny]
-    authentication_classes = []
-    throttle_classes = [WebhookThrottle]
-
-    def post(self, request):
-        ip = client_ip(request)
+def _read_body(request, label):
+    """Corps brut d'une notification, refusé s'il est trop volumineux. Renvoie (corps, réponse d'erreur)."""
+    try:
         length = int(request.META.get("CONTENT_LENGTH") or 0)
-        if length > settings.PAYMENT_WEBHOOK_MAX_BYTES:
-            logger.warning("Webhook trop volumineux (%s octets) depuis %s", length, ip)
-            return Response({"detail": "Payload too large"}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
-        raw = request.body
-        headers = {h: request.headers.get(h, "")[:200] for h in SAFE_HEADERS if request.headers.get(h)}
-        try:
-            payload = json.loads(raw.decode())
-            if not isinstance(payload, dict):
-                raise ValueError
-        except (ValueError, UnicodeDecodeError):
-            payload = None
-
-        valid = monerails.verify_signature(raw, request.headers.get("Monerail-Signature", ""))
-        if not valid or payload is None:
-            # Trace de sécurité, contenu tronqué pour ne pas laisser remplir la base.
-            WebhookEvent.objects.create(
-                status=WebhookEvent.STATUS_REJECTED,
-                signature_valid=valid,
-                headers=headers,
-                ip_address=ip,
-                payload={"raw": raw[:2000].decode(errors="replace")},
-                error="Signature invalide ou trop ancienne" if not valid else "Contenu illisible",
-            )
-            logger.warning("Webhook Monerails refusé depuis %s", ip)
-            return Response({"detail": "Invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
-
-        event_type = str(payload.get("type") or request.headers.get("Monerail-Event-Type") or "")[:50]
-        obj = (payload.get("data") or {}).get("object") if isinstance(payload.get("data"), dict) else None
-        obj = obj if isinstance(obj, dict) else {}
-        livemode = payload.get("livemode") is True
-        environment = "live" if livemode else "test"
-        event_id = str(payload.get("id") or request.headers.get("Monerail-Event-Id") or "")[:120] or None
-
-        # Un événement de test n'agit jamais sur la production (et inversement).
-        mismatch = environment != monerails.key_mode()
-        tx = None if mismatch else find_transaction(obj)
-
-        try:
-            with db_transaction.atomic():
-                webhook = WebhookEvent.objects.create(
-                    event_id=event_id,
-                    event_type=event_type,
-                    environment=environment,
-                    reference=str(obj.get("id") or "")[:64],
-                    transaction=tx,
-                    signature_valid=True,
-                    status=WebhookEvent.STATUS_IGNORED if mismatch else WebhookEvent.STATUS_RECEIVED,
-                    payload=payload,
-                    headers=headers,
-                    ip_address=ip,
-                    error="Mode test/live différent" if mismatch else "",
-                )
-        except IntegrityError:
-            return Response({"detail": "Déjà reçu"})  # renvoi de Monerails : déjà enregistré
-
-        if not mismatch and event_type.startswith(HANDLED_EVENTS):
-            run_in_background(process_webhook, webhook.pk)
-        elif not mismatch:
-            WebhookEvent.objects.filter(pk=webhook.pk).update(status=WebhookEvent.STATUS_IGNORED, error="Événement non géré")
-        return Response({"detail": "OK"})
+    except ValueError:
+        length = 0
+    if length > settings.PAYMENT_WEBHOOK_MAX_BYTES:
+        logger.warning("%s trop volumineuse (%s octets) depuis %s", label, length, client_ip(request))
+        return None, Response({"detail": "Payload too large"}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+    raw = request.body
+    if len(raw) > settings.PAYMENT_WEBHOOK_MAX_BYTES:
+        return None, Response({"detail": "Payload too large"}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+    return raw, None
 
 
 CALLBACK_SAFE_PARAMS = 20
@@ -299,74 +187,6 @@ class MaishaPayCallbackView(APIView):
         return self._handle(request, reference)
 
 
-REESERVA_SAFE_HEADERS = ("X-Riserva-Event", "X-Riserva-Company", "X-Riserva-Mode", "User-Agent", "Content-Type")
-REESERVA_HANDLED_EVENTS = ("payment.collected", "payment.succeeded", "payment.failed")
-
-
-@method_decorator(csrf_exempt, name="dispatch")
-class ReeservaWebhookView(APIView):
-    """Notifications Reeserva (Mobile Money) : tout est enregistré, seules les signatures valides sont
-    traitées, et l'état réel est toujours redemandé à l'API Reeserva (GET /payments/{id}).
-
-    Reeserva traite une réponse 4xx comme un refus définitif (aucun renvoi) et réessaie sur 5xx.
-    """
-
-    permission_classes = [permissions.AllowAny]
-    authentication_classes = []
-    throttle_classes = [WebhookThrottle]
-
-    def post(self, request):
-        ip = client_ip(request)
-        length = int(request.META.get("CONTENT_LENGTH") or 0)
-        if length > settings.PAYMENT_WEBHOOK_MAX_BYTES:
-            logger.warning("Webhook Reeserva trop volumineux (%s octets) depuis %s", length, ip)
-            return Response({"detail": "Payload too large"}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
-        raw = request.body
-        headers = {h: request.headers.get(h, "")[:200] for h in REESERVA_SAFE_HEADERS if request.headers.get(h)}
-        try:
-            payload = json.loads(raw.decode())
-            if not isinstance(payload, dict):
-                raise ValueError
-        except (ValueError, UnicodeDecodeError):
-            payload = None
-
-        valid = reeserva.verify_signature(raw, request.headers.get("X-Riserva-Signature", ""))
-        if not valid or payload is None:
-            WebhookEvent.objects.create(
-                status=WebhookEvent.STATUS_REJECTED, signature_valid=valid, headers=headers, ip_address=ip,
-                payload={"raw": raw[:2000].decode(errors="replace")},
-                error="Signature invalide ou trop ancienne" if not valid else "Contenu illisible",
-            )
-            logger.warning("Webhook Reeserva refusé depuis %s", ip)
-            return Response({"detail": "Invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
-
-        event_type = str(payload.get("event") or request.headers.get("X-Riserva-Event") or "")[:50]
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-        reference = str(data.get("transactionId") or data.get("id") or "")[:64]
-        environment = "test" if request.headers.get("X-Riserva-Mode", "").upper() == "SANDBOX" else "live"
-        # Un même événement peut arriver deux fois (webhook global + notify_url, renvois) : traité une fois.
-        event_id = f"rs:{event_type}:{reference or payload.get('sentAt', '')}"[:120]
-        # Un événement du bac à sable n'agit jamais sur la production (et inversement).
-        mismatch = environment != reeserva.key_mode()
-        tx = None if mismatch else reeserva_find_transaction(data)
-        try:
-            with db_transaction.atomic():
-                webhook = WebhookEvent.objects.create(
-                    event_id=event_id, event_type=event_type, environment=environment, reference=reference,
-                    transaction=tx, signature_valid=True,
-                    status=WebhookEvent.STATUS_IGNORED if mismatch else WebhookEvent.STATUS_RECEIVED,
-                    payload=payload, headers=headers, ip_address=ip,
-                    error="Mode bac à sable/production différent" if mismatch else "",
-                )
-        except IntegrityError:
-            return Response({"detail": "Déjà reçu"})
-        if not mismatch and event_type in REESERVA_HANDLED_EVENTS:
-            run_in_background(process_reeserva_webhook, webhook.pk)
-        elif not mismatch:
-            WebhookEvent.objects.filter(pk=webhook.pk).update(status=WebhookEvent.STATUS_IGNORED, error="Événement non géré")
-        return Response({"detail": "OK"})
-
-
 CHARIOW_SAFE_HEADERS = ("X-Pulse-Delivery-Id", "X-Pulse-Event", "User-Agent", "Content-Type")
 
 
@@ -374,6 +194,11 @@ CHARIOW_SAFE_HEADERS = ("X-Pulse-Delivery-Id", "X-Pulse-Event", "User-Agent", "C
 class ChariowWebhookView(APIView):
     """Pulses Chariow (successful.sale, failed.sale, abandoned.sale) : signature HMAC vérifiée, chaque
     livraison traitée une seule fois, et l'état réel de la vente toujours redemandé à l'API Chariow.
+
+    - Signature invalide : refusée (401) et seulement notée dans les journaux, jamais écrite en base
+      (un inconnu ne peut pas remplir la base avec de fausses notifications).
+    - Anti-rejeu : une même notification (même contenu signé) n'est enregistrée et traitée qu'une fois,
+      quel que soit l'identifiant de livraison envoyé avec elle.
 
     Chariow attend une réponse 2xx en moins de 30 s et désactive la Pulse après 5 échecs : on répond
     tout de suite et on traite juste après.
@@ -385,34 +210,26 @@ class ChariowWebhookView(APIView):
 
     def post(self, request):
         ip = client_ip(request)
-        length = int(request.META.get("CONTENT_LENGTH") or 0)
-        if length > settings.PAYMENT_WEBHOOK_MAX_BYTES:
-            logger.warning("Pulse Chariow trop volumineuse (%s octets) depuis %s", length, ip)
-            return Response({"detail": "Payload too large"}, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
-        raw = request.body
-        headers = {h: request.headers.get(h, "")[:200] for h in CHARIOW_SAFE_HEADERS if request.headers.get(h)}
+        raw, error = _read_body(request, "Pulse Chariow")
+        if error is not None:
+            return error
+        if not chariow.verify_signature(raw, request.headers.get("X-Chariow-Signature", "")):
+            logger.warning("Pulse Chariow refusée (signature invalide) depuis %s", ip)
+            return Response({"detail": "Invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
         try:
             payload = json.loads(raw.decode())
             if not isinstance(payload, dict):
                 raise ValueError
         except (ValueError, UnicodeDecodeError):
-            payload = None
+            logger.warning("Pulse Chariow signée mais illisible depuis %s", ip)
+            return Response({"detail": "Invalid payload"}, status=status.HTTP_400_BAD_REQUEST)
 
-        valid = chariow.verify_signature(raw, request.headers.get("X-Chariow-Signature", ""))
-        if not valid or payload is None:
-            WebhookEvent.objects.create(
-                status=WebhookEvent.STATUS_REJECTED, signature_valid=valid, headers=headers, ip_address=ip,
-                payload={"raw": raw[:500].decode(errors="replace")} if valid else {},
-                error="Signature invalide" if not valid else "Contenu illisible",
-            )
-            logger.warning("Pulse Chariow refusée depuis %s", ip)
-            return Response({"detail": "Invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
-
+        headers = {h: request.headers.get(h, "")[:200] for h in CHARIOW_SAFE_HEADERS if request.headers.get(h)}
         event_type = str(payload.get("event") or request.headers.get("X-Pulse-Event") or "")[:50]
         sale = payload.get("sale") if isinstance(payload.get("sale"), dict) else {}
         reference = str(sale.get("id") or "")[:64]
-        delivery = str(request.headers.get("X-Pulse-Delivery-Id") or "")[:100]
-        event_id = f"ch:{delivery or event_type + ':' + reference}"[:120]
+        # Empreinte du contenu signé : un rejeu (même corps, autre identifiant de livraison) est reconnu.
+        event_id = f"ch:{hashlib.sha256(raw).hexdigest()[:64]}"
         tx = chariow_find_transaction(payload)
         try:
             with db_transaction.atomic():

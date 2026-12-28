@@ -104,6 +104,14 @@ class ManageSectionTests(BaseAdminTest):
         self.assertEqual(self.client.delete(f"/api/admin/banners/{bid}/").status_code, 204)
         self.assertFalse(Banner.objects.exists())
 
+    def test_uploaded_image_gets_random_name_and_real_extension(self):
+        """Une vraie image envoyée sous le nom « page.html » est enregistrée en .png, sous un nom aléatoire."""
+        res = self.client.post("/api/admin/banners/", {"title": "Piège", "image": png("page.html")}, format="multipart")
+        self.assertEqual(res.status_code, 201, res.content)
+        name = Banner.objects.get().image.name
+        self.assertTrue(name.endswith(".png"), name)
+        self.assertNotIn("page", name)
+
     def test_settings(self):
         res = self.client.patch("/api/admin/settings/", {"free_episodes_count": 4}, format="json")
         self.assertEqual(res.json()["free_episodes_count"], 4)
@@ -115,7 +123,8 @@ class ManageSectionTests(BaseAdminTest):
         cg = next(c for c in data["countries"] if c["code"] == "CG")
         self.assertTrue(cg["covered"])
         orange = next(o for o in cg["operators"] if o["code"] == "orange")
-        self.assertFalse(orange["payable"])  # Reeserva ne propose pas Orange au Congo
+        # Opérateur choisi sur la page Chariow : un opérateur actif est payable.
+        self.assertEqual(orange["payable"], Operator.objects.get(country__code="CG", code="orange").is_active)
         mtn = Operator.objects.get(country__code="CG", code="mtn")
         res = self.client.patch(f"/api/admin/operators/{mtn.pk}/", {"prefixes": "06, 04", "logo": png("mtn.png")},
                                 format="multipart")

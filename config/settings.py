@@ -2,14 +2,22 @@ from datetime import timedelta
 from pathlib import Path
 
 import environ
+from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 env = environ.Env(DEBUG=(bool, False))
 environ.Env.read_env(BASE_DIR / ".env")
 
-SECRET_KEY = env("SECRET_KEY", default="dev-insecure-change-me-meldrama-0123456789abcdef")
 DEBUG = env("DEBUG")
+# Clé secrète (signature des jetons JWT, des sessions, des liens) : obligatoire en production.
+# La valeur de développement ci-dessous est publique : le serveur refuse de démarrer avec elle si DEBUG=False.
+_DEV_SECRET_KEY = "dev-insecure-change-me-meldrama-0123456789abcdef"
+SECRET_KEY = env("SECRET_KEY", default=_DEV_SECRET_KEY)
+if not DEBUG and (not SECRET_KEY or SECRET_KEY == _DEV_SECRET_KEY):
+    raise ImproperlyConfigured(
+        "SECRET_KEY manquante dans le .env : impossible de démarrer en production avec la clé de développement."
+    )
 ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=["localhost", "127.0.0.1"])
 if DEBUG:
     # En développement, l'app Flutter doit toujours pouvoir joindre le serveur local :
@@ -126,7 +134,8 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # ---------------------------------------------------------------- API
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        # Jeton JWT, en refusant aussi les comptes verrouillés (apps/accounts/authentication.py).
+        "apps.accounts.authentication.AccountJWTAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
@@ -222,9 +231,13 @@ SHIELD_WINDOW_SECONDS = env.int("SHIELD_WINDOW_SECONDS", default=600)
 SHIELD_BAN_SECONDS = env.int("SHIELD_BAN_SECONDS", default=3600)
 # Adresse de l'admin Django : à remplacer en production par un chemin secret (ex. « gestion-x7k2p/ »).
 DJANGO_ADMIN_PATH = env("DJANGO_ADMIN_PATH", default="admin/").strip("/") + "/"
-# Blocage du compte après trop d'échecs de connexion
+# Force brute (voir apps/accounts/lockout.py) : 5 échecs depuis une même IP sur un compte → cette IP bloquée
+# 30 min pour ce compte ; au-delà de LOGIN_GLOBAL_MAX_FAILURES échecs (toutes IP confondues) en
+# LOGIN_GLOBAL_WINDOW_MINUTES → compte entier bloqué 30 min. Plus jamais de verrouillage automatique.
 LOGIN_MAX_FAILURES = env.int("LOGIN_MAX_FAILURES", default=5)
 LOGIN_LOCK_MINUTES = env.int("LOGIN_LOCK_MINUTES", default=30)
+LOGIN_GLOBAL_MAX_FAILURES = max(10, env.int("LOGIN_GLOBAL_MAX_FAILURES", default=50))
+LOGIN_GLOBAL_WINDOW_MINUTES = env.int("LOGIN_GLOBAL_WINDOW_MINUTES", default=60)
 
 # Connexion avec Google : identifiants client OAuth (publics) du site, d'Android et d'iOS,
 # séparés par des virgules. Vide = bouton Google désactivé (l'API répond 503).
@@ -255,33 +268,6 @@ VIEW_MIN_SECONDS = env.int("VIEW_MIN_SECONDS", default=10)
 VIEW_DEDUP_HOURS = env.int("VIEW_DEDUP_HOURS", default=24)
 VIEW_TOKEN_MAX_AGE = env.int("VIEW_TOKEN_MAX_AGE", default=6 * 3600)
 
-# ---------------------------------------------------------------- Paiement Monerails
-# Encaissement Mobile Money par page de paiement hébergée (https://docs.monerails.com/).
-# La clé secrète (mr_test_… ou mr_live_…) ne quitte jamais le serveur ; le mode vient de la clé.
-MONERAILS_BASE_URL = env("MONERAILS_BASE_URL", default="https://api.monerails.com/v1")
-MONERAILS_API_KEY = env("MONERAILS_API_KEY", default="")
-# Secret du point de réception des notifications (commence par whsec_), utilisé tel quel.
-MONERAILS_WEBHOOK_SECRET = env("MONERAILS_WEBHOOK_SECRET", default="")
-MONERAILS_TIMEOUT = env.int("MONERAILS_TIMEOUT", default=20)
-
-# Prestataire du Mobile Money : "reeserva" (par défaut) ou "monerails"
-MOBILE_MONEY_PROVIDER = env("MOBILE_MONEY_PROVIDER", default="reeserva").strip().lower()
-
-# Reeserva — Mobile Money par push USSD (https://reeserva.com/en/docs). Clé rsk_live_… ou rsk_test_….
-REESERVA_BASE_URL = env("REESERVA_BASE_URL", default="https://reeserva.com/api/v1")
-REESERVA_API_KEY = env("REESERVA_API_KEY", default="")
-# Secret de signature des webhooks (tableau de bord Reeserva › Webhooks), jamais affiché ailleurs.
-REESERVA_WEBHOOK_SECRET = env("REESERVA_WEBHOOK_SECRET", default="")
-REESERVA_TIMEOUT = env.int("REESERVA_TIMEOUT", default=25)
-REESERVA_WEBHOOK_TOLERANCE = env.int("REESERVA_WEBHOOK_TOLERANCE", default=300)  # secondes
-# Champ(s) téléphone envoyé(s) à /payments/collect. Le schéma officiel (CollectDto, openapi.json) n'accepte que
-# « phone_number » : un champ inconnu fait refuser la demande (HTTP 400 VALIDATION_ERROR).
-REESERVA_PHONE_FIELDS = [f.strip() for f in env("REESERVA_PHONE_FIELDS", default="phone_number").split(",") if f.strip()]
-# « description » ne fait pas partie du schéma officiel : envoyée seulement si on l'active explicitement.
-REESERVA_SEND_DESCRIPTION = env.bool("REESERVA_SEND_DESCRIPTION", default=False)
-# Facultatif : adresse de notification par paiement (en plus du webhook global du compte).
-REESERVA_NOTIFY_URL = env("REESERVA_NOTIFY_URL", default="")
-
 # MaishaPay — paiement par carte bancaire (page hébergée CyberSource, montant en dollars)
 MAISHAPAY_BASE_URL = env("MAISHAPAY_BASE_URL", default="https://marchand.maishapay.online/api")
 MAISHAPAY_PUBLIC_KEY = env("MAISHAPAY_PUBLIC_KEY", default="")
@@ -294,9 +280,8 @@ MAISHAPAY_CALLBACK_URL = env("MAISHAPAY_CALLBACK_URL", default="")
 # Dès que la clé, le secret de la Pulse et les produits sont renseignés, le site et l'app utilisent ce
 # parcours : clic sur l'offre → redirection vers Chariow → retour sur MelDrama → accès vérifié côté serveur.
 CHARIOW_ENABLED = env.bool("CHARIOW_ENABLED", default=True)
-# Ancien Mobile Money direct (Reeserva / Monerails : opérateur et numéro saisis dans MelDrama). Désactivé :
-# le Mobile Money passe uniquement par la page Chariow, la carte par MaishaPay. L'historique reste consultable.
-DIRECT_MOBILE_MONEY_ENABLED = env.bool("DIRECT_MOBILE_MONEY_ENABLED", default=False)
+# Le Mobile Money passe uniquement par la page Chariow, la carte par MaishaPay. Les anciens prestataires
+# directs (Reeserva, Monerails) ont été retirés : leurs transactions restent consultables dans l'historique.
 CHARIOW_BASE_URL = env("CHARIOW_BASE_URL", default="https://api.chariow.com/v1")
 CHARIOW_API_KEY = env("CHARIOW_API_KEY", default="")  # sk_live_… (droits checkout.write et sales.read)
 CHARIOW_PULSE_SECRET = env("CHARIOW_PULSE_SECRET", default="")  # whsec_… (Automation → Pulses → Signing secret)
@@ -312,12 +297,12 @@ CHARIOW_AMOUNT_TOLERANCE_PERCENT = min(20, max(0, env.int("CHARIOW_AMOUNT_TOLERA
 PAYMENT_PENDING_MINUTES = max(5, env.int("PAYMENT_PENDING_MINUTES", default=60))
 PAYMENT_MAX_OPEN_PER_USER = env.int("PAYMENT_MAX_OPEN_PER_USER", default=3)
 PAYMENT_MAX_PER_DAY = env.int("PAYMENT_MAX_PER_DAY", default=15)
-# Mobile Money : délai accordé pour valider la demande sur le téléphone (compte à rebours). Passé ce délai,
-# la demande est marquée échouée (une validation tardive reste prise en compte) et une nouvelle peut être envoyée.
-PAYMENT_PUSH_WAIT_SECONDS = min(600, max(30, env.int("PAYMENT_PUSH_WAIT_SECONDS", default=60)))
 PAYMENT_WEBHOOK_MAX_BYTES = env.int("PAYMENT_WEBHOOK_MAX_BYTES", default=65536)
 PAYMENT_ASYNC_PROCESSING = env.bool("PAYMENT_ASYNC_PROCESSING", default=True)
 PAYMENT_SUCCESS_URL = env("PAYMENT_SUCCESS_URL", default="")
+# Garde-fou : en production, un paiement passé avec des clés de TEST (Chariow sk_test_…, MaishaPay mode 0)
+# n'ouvre jamais le Premium. Mettre False uniquement sur un serveur de test.
+PAYMENT_REQUIRE_LIVE = env.bool("PAYMENT_REQUIRE_LIVE", default=not DEBUG)
 PAYMENT_ERROR_URL = env("PAYMENT_ERROR_URL", default="")
 
 # ---------------------------------------------------------------- Production
@@ -342,7 +327,7 @@ LOGGING = {
 
 # ---------------------------------------------------------------- Mesure d'audience
 # Base GeoLite2-City (fichier .mmdb, MaxMind) pour trouver le pays et la ville des visiteurs de
-# l'application mobile. Facultatif : le site web reçoit déjà ces informations de Vercel.
+# l'application mobile. Facultatif : le site web transmet déjà le pays fourni par Cloudflare.
 GEOIP_PATH = env("GEOIP_PATH", default="")
 # Lire le pays dans l'en-tête CF-IPCountry (uniquement si l'API est derrière Cloudflare).
 GEO_TRUST_CLOUDFLARE = env.bool("GEO_TRUST_CLOUDFLARE", default=False)

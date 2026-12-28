@@ -170,8 +170,30 @@ class ChariowTests(APITestCase):
         self.assertEqual(sent, [])
 
     @override_settings(CHARIOW_API_KEY="")
-    def test_direct_flow_when_chariow_not_configured(self):
-        self.assertEqual(self.client.get(reverse("payment-countries")).json()["checkout_flow"], "direct")
+    def test_no_partner_when_chariow_not_configured(self):
+        data = self.client.get(reverse("payment-countries")).json()
+        self.assertEqual((data["checkout_flow"], data["partner_name"]), ("partner", None))
+
+    # ------------------------------------------------------------------ Garde-fou production
+
+    @override_settings(PAYMENT_REQUIRE_LIVE=True)
+    def test_test_key_never_grants_access_in_production(self):
+        """Clé sk_test_ sur un serveur de production : la vente « payée » n'ouvre pas le Premium."""
+        self.start()
+        tx = Transaction.objects.get()
+        res, _ = self.confirm(tx, sale(tx))
+        self.assertEqual(res.json()["status"], "failed")
+        tx.refresh_from_db()
+        self.assertIn("mode test", tx.failure_reason)
+        self.assertFalse(has_active_subscription(self.user))
+
+    @override_settings(PAYMENT_REQUIRE_LIVE=True, CHARIOW_API_KEY="sk_live_chariow_abc123")
+    def test_live_key_grants_access_in_production(self):
+        self.start()
+        tx = Transaction.objects.get()
+        res, _ = self.confirm(tx, sale(tx))
+        self.assertEqual(res.json()["status"], "completed")
+        self.assertTrue(has_active_subscription(self.user))
 
     # ------------------------------------------------------------------ Confirmation
 
@@ -289,6 +311,18 @@ class ChariowTests(APITestCase):
         self.assertEqual(res.status_code, 401)
         self.assertEqual(sent, [])
         self.assertFalse(has_active_subscription(self.user))
+        self.assertFalse(WebhookEvent.objects.exists())  # rien n'est écrit en base pour un inconnu
+
+    def test_pulse_replay_with_another_delivery_id_ignored(self):
+        """Une Pulse signée rejouée avec un autre identifiant de livraison n'est pas traitée deux fois."""
+        self.start()
+        tx = Transaction.objects.get()
+        body = {"event": "successful.sale", "sale": {"id": SALE_ID}}
+        self.pulse(body, sale(tx), delivery="dlv_1")
+        res, sent = self.pulse(body, sale(tx), delivery="dlv_autre")
+        self.assertEqual(res.json()["detail"], "Déjà reçu")
+        self.assertEqual(sent, [])
+        self.assertEqual(WebhookEvent.objects.count(), 1)
 
     def test_pulse_never_trusted_alone(self):
         """La Pulse dit « payé » mais l'API répond « en attente » : pas d'accès."""

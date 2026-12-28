@@ -1,9 +1,6 @@
-"""Offre Annuelle : 50 $ pour 365 jours, montants locaux, cumul avec un accès en cours, paiement."""
+"""Offre Annuelle : 50 $ pour 365 jours, montants locaux, cumul avec un accès en cours, prix Chariow."""
 
-import json
-from datetime import timedelta
 from decimal import Decimal
-from unittest import mock
 
 from django.core.cache import cache
 from django.test import override_settings
@@ -12,9 +9,6 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from apps.accounts.models import User
-from apps.payments.models import Transaction
-from apps.payments.test_reeserva import RS_KEYS
-from apps.payments.tests import FakeResponse
 from apps.subscriptions.models import Plan
 from apps.subscriptions.services import current_end_at, grant_subscription
 
@@ -44,22 +38,8 @@ class YearlyPlanTests(APITestCase):
         grant_subscription(self.user, self.yearly)
         self.assertEqual((current_end_at(self.user) - first.start_at).days, 7 + 365)  # aucun jour perdu
 
-    @override_settings(**RS_KEYS)
-    def test_pay_yearly_by_mobile_money_in_cdf(self):
-        self.client.force_authenticate(self.user)
-        sent = []
+    @override_settings(CHARIOW_CURRENCY="CDF")
+    def test_yearly_price_in_cdf_for_chariow(self):
+        from apps.payments.services import partner_charge
 
-        def fake(req, timeout=None):
-            body = json.loads(req.data.decode()) if req.data else {}
-            sent.append(body)
-            return FakeResponse({"success": True, "data": {"id": "pay_Y", "status": "PENDING", "type": "COLLECTION",
-                                                           "amount": str(body.get("amount")), "currency": body.get("currency")}}, 202)
-
-        with mock.patch("apps.payments.reeserva.urllib.request.urlopen", side_effect=fake):
-            res = self.client.post(reverse("payment-checkout"), {
-                "plan": "yearly", "method": "mobile_money", "country": "CD", "operator": "mpesa", "phone": "0812345678",
-            }, format="json")
-        self.assertEqual(res.status_code, 201, res.content)
-        self.assertEqual((sent[0]["amount"], sent[0]["currency"]), (115000, "CDF"))
-        tx = Transaction.objects.get()
-        self.assertEqual((tx.plan.code, tx.amount_usd), ("yearly", Decimal("50.00")))
+        self.assertEqual(partner_charge(self.yearly), (115000, "CDF"))  # 50 × 2300

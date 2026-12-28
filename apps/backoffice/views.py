@@ -24,9 +24,9 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
-from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from apps.accounts import lockout
+from apps.accounts.authentication import AccountJWTAuthentication
 from apps.catalog.models import Series, WatchProgress
 from apps.payments.models import Transaction
 from apps.subscriptions.models import Subscription
@@ -94,7 +94,7 @@ def _role_dict(role: Role, members_count=None):
 
 
 # ======================================================================== Mesure d'audience
-class OptionalJWTAuthentication(JWTAuthentication):
+class OptionalJWTAuthentication(AccountJWTAuthentication):
     """Un jeton invalide ou expiré ne bloque pas la mesure d'audience : la visite reste anonyme."""
 
     def authenticate(self, request):
@@ -564,6 +564,10 @@ class UserDetailView(AdminAPIView):
         if u.is_active != value:
             u.is_active = value
             u.save(update_fields=["is_active"])
+            if not value:
+                from apps.accounts.sessions import revoke_all_sessions
+
+                revoke_all_sessions(u)  # compte désactivé : déconnecté de tous les appareils
             log_action(request, "user.activate" if value else "user.deactivate", u)
         return Response({"id": u.pk, "is_active": u.is_active})
 

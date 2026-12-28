@@ -274,7 +274,7 @@ def build_transactions_pdf(transactions, *, period_label: str, filters_label: st
         "dollar américain (USD).", small))
     if outside:
         story.append(Paragraph(
-            f"{_n(outside)} paiement(s) réussi(s) hors de ces canaux (anciens prestataires, dont Reeserva) figurent dans le détail "
+            f"{_n(outside)} paiement(s) réussi(s) hors de ces canaux (anciens prestataires retirés) figurent dans le détail "
             "mais ne sont pas inclus dans les totaux ci-dessus.", small))
 
     # ------------------------------------------------------------ 3. Répartitions

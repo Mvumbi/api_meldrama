@@ -139,6 +139,14 @@ class ShieldTests(TestCase):
             self.client.get("/phpmyadmin/", REMOTE_ADDR="127.0.0.1")
         self.assertNotEqual(self.client.get("/api/catalog/home/", REMOTE_ADDR="127.0.0.1").status_code, 403)
 
+    @override_settings(SHIELD_MAX_STRIKES=3, REST_FRAMEWORK={**__import__("django.conf", fromlist=["x"]).settings.REST_FRAMEWORK, "NUM_PROXIES": 1})
+    def test_fake_local_ip_in_header_is_not_protected(self):
+        """Un attaquant qui annonce « 127.0.0.1 » dans X-Forwarded-For est banni comme n'importe qui."""
+        fake = {"REMOTE_ADDR": "127.0.0.1", "HTTP_X_FORWARDED_FOR": "127.0.0.1"}
+        for path in ("/.env", "/wp-admin/install.php", "/.git/config"):
+            self.client.get(path, **fake)
+        self.assertEqual(self.client.get("/api/catalog/home/", **fake).status_code, 403)
+
     def test_normal_paths_untouched(self):
         self.assertFalse(__import__("config.shield", fromlist=["x"]).is_scan("/api/admin/transactions/export.csv"))
         self.assertFalse(__import__("config.shield", fromlist=["x"]).is_scan("/media/series/covers/a.webp"))

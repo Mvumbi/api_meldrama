@@ -20,7 +20,7 @@ class ChannelTests(BaseAdminTest):
         self.tx("partner", "USD", 300)      # page Chariow : 3,00 USD
         self.tx("card", "USD", 82)          # 0,82 USD (centimes)
         self.tx("card", "XAF", 500)         # ancien prestataire : exclu
-        self.tx("mobile_money", "XAF", 500, 21)  # ancien Mobile Money direct (Reeserva) : plus compté
+        self.tx("mobile_money", "XAF", 500, 21)  # ancien Mobile Money direct (prestataire retiré) : plus compté
         partner, card = stats.revenue_channels(Transaction.objects.all())
         self.assertEqual((partner["key"], partner["provider"], partner["count"]), ("partner", "Chariow", 1))
         self.assertEqual(partner["currencies"][0]["amount"], 3.0)

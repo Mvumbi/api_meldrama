@@ -45,7 +45,7 @@ class CountriesThrottle(AnonRateThrottle):
 
 
 class WebhookThrottle(SimpleRateThrottle):
-    """Notifications Monerails : limite par IP pour encaisser les tentatives de saturation."""
+    """Notifications des prestataires (Chariow, retour MaishaPay) : limite par IP contre les tentatives de saturation."""
 
     scope = "payment_webhook"
 

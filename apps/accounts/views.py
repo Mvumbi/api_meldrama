@@ -13,7 +13,6 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
-from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
@@ -28,6 +27,7 @@ from .emails import (
     send_verification_code,
 )
 from .models import PasswordResetCode, SocialAccount
+from .sessions import revoke_all_sessions
 from .serializers import (
     ChangePasswordSerializer,
     EmailTokenObtainPairSerializer,
@@ -58,8 +58,7 @@ RESEND_COOLDOWN_SECONDS = 60
 
 def logout_everywhere(user):
     """Révoque tous les refresh tokens de l'utilisateur (déconnexion de tous les appareils)."""
-    for token in OutstandingToken.objects.filter(user=user):
-        BlacklistedToken.objects.get_or_create(token=token)
+    revoke_all_sessions(user)
 
 
 class AuthThrottleMixin:
@@ -228,14 +227,15 @@ class LoginView(AuthThrottleMixin, TokenObtainPairView):
 
     def post(self, request, *args, **kwargs):
         email = str(request.data.get("email", "")).strip().lower()
-        kind, remaining = lockout.status(email)
+        ip = lockout.request_ip(request)
+        kind, remaining = lockout.status(email, ip)
         if kind:
             return _locked_response(kind, remaining)
         try:
             response = super().post(request, *args, **kwargs)
         except EmailNotVerified as exc:
             # Mot de passe correct, adresse jamais confirmée : on renvoie un code, sans jeton.
-            lockout.reset(email)
+            lockout.reset(email, ip)
             _send_verification(exc.user)
             return Response(
                 {"code": "EMAIL_NOT_VERIFIED", "verification_required": True, "email": exc.user.email,
@@ -243,11 +243,11 @@ class LoginView(AuthThrottleMixin, TokenObtainPairView):
                 status=status.HTTP_403_FORBIDDEN,
             )
         except AuthenticationFailed:
-            kind, remaining = lockout.status(email)
+            kind, remaining = lockout.status(email, ip)
             if kind:
                 return _locked_response(kind, remaining)
             raise
-        lockout.reset(email)
+        lockout.reset(email, ip)
         return response
 
 
@@ -321,7 +321,7 @@ class GoogleAuthView(AuthThrottleMixin, generics.GenericAPIView):
         SocialAccount.objects.filter(pk=social.pk).update(last_login_at=now, email=info["email"])
         User.objects.filter(pk=user.pk).update(last_login=now)
         # Identité prouvée par Google : les échecs de mot de passe en cours sont effacés.
-        lockout.reset(user.email)
+        lockout.reset(user.email, lockout.request_ip(request))
         user.refresh_from_db()
         logger.info("Connexion Google réussie (utilisateur %s, nouveau=%s)", user.pk, created)
         if created or welcome:
@@ -339,9 +339,33 @@ class GoogleAuthView(AuthThrottleMixin, generics.GenericAPIView):
 
 
 class RefreshView(AuthThrottleMixin, TokenRefreshView):
-    """Renouvelle les jetons et met à jour la « dernière connexion » (au plus une fois par heure)."""
+    """Renouvelle les jetons et met à jour la « dernière connexion » (au plus une fois par heure).
+
+    Un compte désactivé ou verrouillé ne peut plus renouveler ses jetons : le jeton présenté est révoqué."""
+
+    @staticmethod
+    def _refuse_blocked_account(request):
+        raw = request.data.get("refresh") if hasattr(request.data, "get") else None
+        if not isinstance(raw, str) or not raw:
+            return None  # la vue standard renverra l'erreur habituelle
+        try:
+            token = RefreshToken(raw)
+        except TokenError:
+            return None
+        user = User.objects.filter(pk=token.get("user_id")).only("is_active", "locked_at").first()
+        if user is not None and user.is_active and not user.locked_at:
+            return None
+        try:
+            token.blacklist()
+        except Exception:  # déjà révoqué
+            pass
+        return Response({"detail": "Session expirée. Reconnecte-toi.", "code": "token_not_valid"},
+                        status=status.HTTP_401_UNAUTHORIZED)
 
     def post(self, request, *args, **kwargs):
+        refused = self._refuse_blocked_account(request)
+        if refused is not None:
+            return refused
         response = super().post(request, *args, **kwargs)
         if response.status_code == 200 and response.data.get("access"):
             try:
@@ -397,7 +421,8 @@ class ChangePasswordView(generics.GenericAPIView):
 
     def post(self, request):
         user = request.user
-        kind, remaining = lockout.status(user.email)
+        ip = lockout.request_ip(request)
+        kind, remaining = lockout.status(user.email, ip)
         if kind:
             return _locked_response(kind, remaining)
         if not user.has_usable_password():
@@ -410,10 +435,11 @@ class ChangePasswordView(generics.GenericAPIView):
         serializer = self.get_serializer(data=request.data)
         if not serializer.is_valid():
             if "old_password" in serializer.errors:
-                kind, remaining = lockout.register_failure(user.email, reason="changement de mot de passe")
-                if kind == lockout.HARD:
-                    logout_everywhere(user)  # session peut-être volée : tous les appareils sont déconnectés
+                kind, remaining = lockout.register_failure(user.email, reason="changement de mot de passe", ip=ip)
                 if kind:
+                    # Trop de mauvais « ancien mot de passe » depuis une session ouverte : elle a peut-être été
+                    # volée. Tous les appareils sont déconnectés (le titulaire se reconnecte normalement).
+                    logout_everywhere(user)
                     return _locked_response(kind, remaining)
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         with transaction.atomic():

@@ -26,3 +26,12 @@ def enforce_session_limit(user):
     for pk in stale:
         BlacklistedToken.objects.get_or_create(token_id=pk)
     return len(stale)
+
+
+def revoke_all_sessions(user):
+    """Révoque tous les jetons de renouvellement de l'utilisateur (déconnexion de tous les appareils).
+
+    Les jetons d'accès déjà délivrés sont refusés dès l'appel suivant si le compte est verrouillé ou
+    désactivé (voir authentication.py) ; sinon ils expirent d'eux-mêmes en 30 minutes au plus."""
+    for token in OutstandingToken.objects.filter(user=user):
+        BlacklistedToken.objects.get_or_create(token=token)

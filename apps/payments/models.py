@@ -277,7 +277,7 @@ class TransactionEvent(models.Model):
 
 
 class ProviderCall(models.Model):
-    """Chaque appel à l'API du prestataire de paiement (Monerails), sans jamais stocker les clés."""
+    """Chaque appel à l'API d'un prestataire de paiement (Chariow, MaishaPay), sans jamais stocker les clés."""
 
     transaction = models.ForeignKey(
         Transaction, on_delete=models.SET_NULL, null=True, blank=True, related_name="provider_calls"
@@ -302,7 +302,7 @@ class ProviderCall(models.Model):
 
 
 class WebhookEvent(models.Model):
-    """Toutes les notifications reçues du prestataire (Monerails), valides ou non (trace de sécurité)."""
+    """Notifications valides reçues des prestataires (Chariow), et anciennes notifications (historique)."""
 
     STATUS_RECEIVED = "received"
     STATUS_PROCESSED = "processed"

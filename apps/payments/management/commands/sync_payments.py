@@ -1,4 +1,4 @@
-"""Revérifie les paiements en attente (Monerails, MaishaPay) et clôt ceux qui ont expiré.
+"""Revérifie les paiements en attente (Chariow, MaishaPay) et clôt ceux qui ont expiré.
 
 Rattrape aussi les paiements carte confirmés en retard par MaishaPay (jusqu'à 3 jours).
 

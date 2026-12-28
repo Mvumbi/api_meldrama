@@ -8,6 +8,8 @@ Parcours d'un envoi de vidéo :
    POST episodes/<id>/refresh/ pour suivre l'avancement.
 """
 
+import uuid
+
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Max
@@ -28,6 +30,7 @@ from .views import AdminAPIView, SeriesListView
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
+IMAGE_EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
 VIDEO_TYPES = ("video/mp4", "video/quicktime", "video/x-matroska", "video/webm", "video/x-msvideo", "video/mpeg")
 TRUE_VALUES = {"1", "true", "on", "yes", "oui"}
 
@@ -51,7 +54,10 @@ def _image_url(request, field):
 
 
 def _check_image(upload, label):
-    """Refuse tout ce qui n'est pas une vraie image JPEG, PNG ou WebP de taille raisonnable."""
+    """Refuse tout ce qui n'est pas une vraie image JPEG, PNG ou WebP de taille raisonnable.
+
+    Une image acceptée est renommée (nom aléatoire + extension de son VRAI format) : le nom choisi par
+    l'expéditeur n'est jamais gardé, donc aucun fichier ne peut être servi comme une page web (x.html…)."""
     if upload.size > MAX_IMAGE_BYTES:
         return f"{label} : image trop lourde (8 Mo maximum)."
     try:
@@ -64,6 +70,7 @@ def _check_image(upload, label):
         upload.seek(0)
     if fmt not in IMAGE_FORMATS:
         return f"{label} : formats acceptés JPEG, PNG ou WebP."
+    upload.name = f"{uuid.uuid4().hex}.{IMAGE_EXTENSIONS[fmt]}"
     return None
 
 

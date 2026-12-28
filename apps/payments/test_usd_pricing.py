@@ -1,8 +1,8 @@
-"""Prix en dollars, montant débité dans la devise du pays (XAF, XOF ou CDF), tarifs du tableau de bord."""
+"""Prix en dollars, montant attendu dans la devise de la boutique Chariow (XAF, XOF, CDF ou USD), tarifs du tableau de bord."""
 
-import json
 from decimal import Decimal
 
+from django.test import override_settings
 from django.urls import reverse
 from rest_framework.test import APITestCase
 
@@ -11,8 +11,7 @@ from apps.backoffice.models import Role, StaffMember
 from apps.subscriptions.models import Plan, PricingSettings
 from apps.subscriptions.pricing import local_amount
 
-from .models import Transaction
-from .tests import PaymentTestCase
+from .services import partner_charge
 
 
 class PricingMathTests(APITestCase):
@@ -35,34 +34,32 @@ class PricingMathTests(APITestCase):
         self.assertEqual(weekly["local_prices"], {"XAF": 500, "XOF": 500, "CDF": 1900})
 
 
-class UsdCheckoutTests(PaymentTestCase):
+class PartnerChargeTests(APITestCase):
+    """Montant attendu dans la boutique Chariow : prix en dollars × taux du tableau de bord (devise de la boutique)."""
+
     def setUp(self):
-        super().setUp()
-        plan = Plan.objects.get(code="monthly")
-        plan.price_usd = Decimal("2.99")
-        plan.save()
+        self.plan = Plan.objects.get(code="monthly")
+        self.plan.price_usd = Decimal("2.99")
+        self.plan.save()
 
-    def test_amount_from_dollars_in_country_currency(self):
-        res, sent = self.checkout(plan="monthly", country="SN")
-        self.assertEqual(res.status_code, 201, res.content)
-        body = json.loads(sent[-1].data.decode())
-        self.assertEqual((body["amount"], body["currency"]), (1800, "XOF"))
-        tx = Transaction.objects.get()
-        self.assertEqual((tx.amount, tx.currency, tx.amount_usd, tx.usd_rate), (1800, "XOF", Decimal("2.99"), Decimal("610.00")))
-        self.assertEqual(res.json()["amount_usd"], 2.99)
+    @override_settings(CHARIOW_CURRENCY="XOF")
+    def test_amount_from_dollars_in_shop_currency(self):
+        self.assertEqual(partner_charge(self.plan), (1800, "XOF"))  # 2,99 × 610 = 1823,9 → 1800
 
+    @override_settings(CHARIOW_CURRENCY="CDF")
     def test_cdf_uses_its_own_rate(self):
-        res, sent = self.checkout(plan="monthly", country="CD")
-        body = json.loads(sent[-1].data.decode())
-        self.assertEqual((body["amount"], body["currency"]), (690000, "CDF"))  # 2,99 × 2300 = 6877 → 6900 FC
-        self.assertEqual(Transaction.objects.get().usd_rate, Decimal("2300.00"))
+        self.assertEqual(partner_charge(self.plan), (6900, "CDF"))  # 2,99 × 2300 = 6877 → 6900 FC
 
+    @override_settings(CHARIOW_CURRENCY="USD")
+    def test_dollars_in_cents(self):
+        self.assertEqual(partner_charge(self.plan), (299, "USD"))
+
+    @override_settings(CHARIOW_CURRENCY="XAF")
     def test_rate_change_applies_to_next_payment(self):
         pricing = PricingSettings.load()
         pricing.usd_rate = Decimal("650")
         pricing.save()
-        self.checkout(plan="monthly", country="CM")
-        self.assertEqual(Transaction.objects.get().amount, 1950)  # 2,99 × 650 = 1943,5 → 1950
+        self.assertEqual(partner_charge(self.plan), (1950, "XAF"))  # 2,99 × 650 = 1943,5 → 1950
 
 
 class PricingAdminTests(APITestCase):

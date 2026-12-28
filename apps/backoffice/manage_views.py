@@ -16,9 +16,8 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.response import Response
 
 from apps.catalog.models import Banner, Category, PlatformSettings, Series
-from apps.payments import reeserva
 from apps.payments.models import Country, Operator, ProviderCall, WebhookEvent
-from apps.payments.services import mobile_money_provider_name
+from apps.payments.services import partner_checkout_enabled
 from apps.payments.views import COUNTRIES_CACHE_KEY
 from apps.subscriptions.models import Plan, Subscription
 
@@ -220,16 +219,16 @@ def _operator(request, op, country_code):
     return {
         "id": op.pk, "code": op.code, "name": op.name, "prefixes": op.prefixes, "color": op.color,
         "logo": _image_url(request, op.logo), "is_active": op.is_active, "order": op.order,
-        "payable": reeserva.supports(country_code, op) if mobile_money_provider_name() == reeserva.PROVIDER else True,
+        # Le client choisit son opérateur sur la page Chariow : l'opérateur actif est considéré payable.
+        "payable": op.is_active,
     }
 
 
 def _country(request, c):
-    route = reeserva.COVERAGE.get(c.code)
     return {
         "id": c.pk, "code": c.code, "name": c.name, "flag": c.flag, "dial_code": c.dial_code, "currency": c.currency,
         "phone_digits": c.phone_digits, "is_active": c.is_active, "mobile_money_enabled": c.mobile_money_enabled,
-        "order": c.order, "covered": bool(route and route[0] == c.currency),
+        "order": c.order, "covered": c.mobile_money_enabled,
         "operators": [_operator(request, op, c.code) for op in c.operators.all()],
     }
 
@@ -239,7 +238,8 @@ class CountryListView(AdminAPIView):
 
     def get(self, request):
         rows = Country.objects.prefetch_related("operators").order_by("order", "name")
-        return Response({"provider": mobile_money_provider_name(), "countries": [_country(request, c) for c in rows]})
+        return Response({"provider": "chariow" if partner_checkout_enabled() else None,
+                         "countries": [_country(request, c) for c in rows]})
 
 
 class CountryItemView(AdminAPIView):
